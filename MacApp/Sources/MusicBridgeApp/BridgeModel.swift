@@ -866,8 +866,8 @@ final class BridgeModel: ObservableObject {
     }
 
     private func downloadAndInstallComponents() async throws {
-        let packURL = URL(string: "https://github.com/ZexinLiu725/music-bridge/releases/download/components-4/music-bridge-components.zip")!
-        let expectedSHA256 = "fbcc61ba9085de5c15ccc4fc6668b36b8d889209f3f287e86e872c07bf7091a3"
+        let packURL = URL(string: "https://github.com/ZexinLiu725/music-bridge/releases/download/components-5/music-bridge-components.zip")!
+        let expectedSHA256 = "d0e64736e0c457bbbd6aca0371b23664ba54a00042cc79fdcf80321e29310186"
         let fm = FileManager.default
         let staging = fm.temporaryDirectory.appendingPathComponent("music-bridge-components-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
