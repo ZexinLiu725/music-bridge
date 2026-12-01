@@ -99,10 +99,13 @@ struct SettingsPage: View {
             if let note = model.appleLoginNote {
                 Text(note).font(.system(size: 12, weight: .medium)).foregroundStyle(Paint.blue).lineSpacing(3)
             }
-            if model.componentsMissing {
-                Button(model.provisioning ? "正在备齐组件…" : "一键备齐组件") { model.provisionComponents() }
-                    .disabled(model.provisioning)
-            }
+            // Always shown: existing users need a visible way to pull a
+            // newer component pack. Gating this on componentsMissing hid
+            // the button from everyone who already had components, which
+            // made the v8 key-rotation fix unreachable for them (ZXH,
+            // 2026-12-01).
+            Button(model.provisioning ? "正在备齐组件…" : (model.componentsMissing ? "一键备齐组件" : "重新安装组件")) { model.provisionComponents() }
+                .disabled(model.provisioning)
         }
         .padding(23)
         .frame(maxWidth: .infinity, alignment: .leading)
