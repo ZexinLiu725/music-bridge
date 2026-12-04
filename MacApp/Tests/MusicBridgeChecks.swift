@@ -17,6 +17,34 @@ struct BridgeChecks {
         precondition(PlaylistSource.isAppleAlbumURL(URL(string: "https://music.apple.com/cn/album/example/123456")!))
         precondition(!PlaylistSource.isAppleAlbumURL(URL(string: "https://music.apple.com/cn/album/example/123456?i=789")!))
         precondition(!PlaylistSource.isAppleAlbumURL(URL(string: "https://music.apple.com/cn/song/example/123456")!))
+        // Album links whose slug carries raw Chinese characters (copied
+        // from share text or an address bar, not percent-encoded) must
+        // still be recognized, and come out percent-encoded.
+        precondition(PlaylistSource.identify("https://music.apple.com/cn/album/private-corner迷你音樂會/1443324127") == .apple)
+        precondition(PlaylistSource.extractURL("https://music.apple.com/cn/album/private-corner迷你音樂會/1443324127")?.absoluteString
+            == "https://music.apple.com/cn/album/private-corner%E8%BF%B7%E4%BD%A0%E9%9F%B3%E6%A8%82%E6%9C%83/1443324127")
+        precondition(PlaylistSource.identify("分享張學友的專輯《Private Corner迷你音樂會》https://music.apple.com/cn/album/private-corner迷你音樂會/1443324127") == .apple)
+        precondition(PlaylistSource.identify("https://music.apple.com/cn/album/private-corner%E8%BF%B7%E4%BD%A0%E9%9F%B3%E6%A8%82%E6%9C%83/1443324127") == .apple)
+        // Update check: release tags pack major/minor (v82 = 8.2), and
+        // only app releases count — component packs must never be
+        // picked, drafts and prereleases are skipped.
+        precondition(UpdateChecker.version(fromTag: "app-2026-12-04-v82")?.major == 8 && UpdateChecker.version(fromTag: "app-2026-12-04-v82")?.minor == 2)
+        precondition(UpdateChecker.version(fromTag: "app-2026-12-01-v8")?.major == 8 && UpdateChecker.version(fromTag: "app-2026-12-01-v8")?.minor == 0)
+        precondition(UpdateChecker.version(fromTag: "app-2026-11-16-v6")?.major == 6 && UpdateChecker.version(fromTag: "app-2026-11-16-v6")?.minor == 0)
+        precondition(UpdateChecker.version(fromTag: "components-5") == nil)
+        precondition(UpdateChecker.version(fromShortVersion: "8.2")?.major == 8 && UpdateChecker.version(fromShortVersion: "8.2")?.minor == 2)
+        precondition(UpdateChecker.isNewer((8, 2), than: (8, 1)))
+        precondition(UpdateChecker.isNewer((9, 0), than: (8, 2)))
+        precondition(!UpdateChecker.isNewer((8, 2), than: (8, 2)))
+        precondition(!UpdateChecker.isNewer((8, 1), than: (8, 2)))
+        let releasesJSON = Data("""
+        [{"tag_name":"components-6","name":"组件包 v6","html_url":"https://github.com/ZexinLiu725/music-bridge/releases/tag/components-6","draft":false,"prerelease":false},
+         {"tag_name":"app-2026-12-10-v83","name":"Music Bridge v8.3","html_url":"https://github.com/ZexinLiu725/music-bridge/releases/tag/app-2026-12-10-v83","draft":true,"prerelease":false},
+         {"tag_name":"app-2026-12-04-v82","name":"Music Bridge v8.2","html_url":"https://github.com/ZexinLiu725/music-bridge/releases/tag/app-2026-12-04-v82","draft":false,"prerelease":false}]
+        """.utf8)
+        let picked = UpdateChecker.pickAppRelease(from: releasesJSON)
+        precondition(picked?.tag == "app-2026-12-04-v82" && picked?.displayVersion == "v8.2")
+        precondition(UpdateChecker.pickAppRelease(from: Data("not json".utf8)) == nil)
         let albumJSON = Data("""
         {"code":200,"album":{"id":162353328,"name":"REMEMBRANCE Leslie","size":2,"picUrl":"https://example.com/a.jpg"},"songs":[{"name":"第一首","ar":[{"name":"张国荣"}]},{"name":"第二首","ar":[{"name":"张国荣"}]}]}
         """.utf8)
@@ -41,9 +69,15 @@ struct BridgeChecks {
                                 deviceProvider: { devices }, monitorDevices: false)
         defer { model.shutdown() }
         precondition(model.device == nil && !model.canImport && model.deviceStatus == "等待连接")
-        precondition(model.quality == .hiRes)
+        // The default tier has been lossless (48 kHz cap) since
+        // 2026-11-05; this block used to expect the old hi-res default.
+        precondition(model.quality == .lossless)
         let wrapper = URL(string: "http://127.0.0.1:12340")!
         let urls = ["https://music.apple.com/cn/playlist/example/pl.abc"]
+        let defaultArguments = DownloaderRunner.arguments(urls: urls, wrapperURL: wrapper, quality: model.quality)
+        precondition(defaultArguments == ["--lite-server", wrapper.absoluteString, "--alac-max", "48000", "--json"] + urls)
+        precondition(!defaultArguments.contains("--aac") && !defaultArguments.contains("--atmos"))
+        model.quality = .hiRes
         let highArguments = DownloaderRunner.arguments(urls: urls, wrapperURL: wrapper, quality: model.quality)
         precondition(highArguments == ["--lite-server", wrapper.absoluteString, "--alac-max", "192000", "--json"] + urls)
         precondition(!highArguments.contains("--aac") && !highArguments.contains("--atmos"))

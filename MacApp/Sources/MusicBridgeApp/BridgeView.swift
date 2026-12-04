@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Shared with SettingsPage.swift since the v10 split.
@@ -31,15 +32,20 @@ struct BridgeView: View {
             sidebar
             Rectangle().fill(Paint.line).frame(width: 1)
             ScrollView(.vertical) {
-                Group {
-                    switch page {
-                    case .download: downloadPage
-                    case .importMusic: importPage
-                    case .decode: decodePage
-                    case .settings: SettingsPage(model: model)
+                VStack(spacing: 16) {
+                    if let update = model.availableUpdate {
+                        updateBanner(update)
                     }
+                    Group {
+                        switch page {
+                        case .download: downloadPage
+                        case .importMusic: importPage
+                        case .decode: decodePage
+                        case .settings: SettingsPage(model: model)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
                 }
-                .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.horizontal, 30)
                 .padding(.top, 28)
                 .padding(.bottom, 32)
@@ -165,6 +171,23 @@ struct BridgeView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    /// Sits above every page while a newer app release exists and the
+    /// user has not dismissed this version: what is new, one click to
+    /// the download page, one click to make it go away.
+    private func updateBanner(_ update: AppRelease) -> some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("有新版本 \(update.displayVersion)").font(.system(size: 13, weight: .semibold))
+                Text(update.title).font(.system(size: 11)).foregroundStyle(Paint.secondary).lineLimit(2)
+            }
+            Spacer()
+            Button("忽略") { model.dismissUpdate() }.buttonStyle(.link)
+            Button("去下载") { NSWorkspace.shared.open(update.pageURL) }.buttonStyle(BlueButtonStyle())
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .floatingSurface()
     }
 
     private var downloadPage: some View {

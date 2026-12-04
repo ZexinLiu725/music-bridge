@@ -5,13 +5,27 @@ import SwiftUI
 enum PlaylistSource: Equatable {
     case apple, netease, qq, kugou
 
+    /// URL(string:) rejects link text that carries raw non-ASCII
+    /// characters, which is exactly how Apple Music links for Chinese
+    /// albums arrive when copied out of share text or an address bar
+    /// (the album-name slug shows as Chinese characters instead of
+    /// percent escapes). Encode whatever cannot appear literally in a
+    /// URL and try again; existing percent escapes pass through.
+    private static func lenientURL(from raw: String) -> URL? {
+        if let url = URL(string: raw) { return url }
+        let allowed = CharacterSet.alphanumerics
+            .union(CharacterSet(charactersIn: "-._~:/?#[]@!$&'()*+,;=%"))
+        guard let encoded = raw.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        return URL(string: encoded)
+    }
+
     static func extractURL(_ text: String) -> URL? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let expression = try? NSRegularExpression(pattern: "https?://[^\\s<>\"，。！？）]+")
         for match in expression?.matches(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)) ?? [] {
             guard let range = Range(match.range, in: trimmed) else { continue }
-            let raw = String(trimmed[range]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;!?)"))
-            if let url = URL(string: raw), let host = url.host?.lowercased(),
+            let raw = String(trimmed[range]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;!?)》"))
+            if let url = lenientURL(from: raw), let host = url.host?.lowercased(),
                ["music.163.com", "163cn.tv", "music.apple.com", "itunes.apple.com",
                 "y.qq.com", "i.y.qq.com", "i2.y.qq.com",
                 "www.kugou.com", "m.kugou.com", "kugou.com"].contains(host),
@@ -272,6 +286,41 @@ final class BridgeModel: ObservableObject {
             Task { @MainActor in await self.refreshNeteaseAccount() }
         }
         Task { @MainActor in await self.checkService() }
+        if usesSystemDeviceProvider {
+            Task { @MainActor in await self.checkForAppUpdate() }
+        }
+    }
+
+    /// The newest app release on GitHub, when it is newer than the
+    /// running build and the user has not dismissed this exact version.
+    /// Drives the update banner; nil means nothing to show.
+    @Published var availableUpdate: AppRelease?
+
+    /// Once-a-day, fully silent update check: any failure (offline,
+    /// GitHub unreachable, unexpected payload) simply shows nothing.
+    /// Users kept hitting long-fixed bugs on old builds because
+    /// nothing ever told them a newer version existed.
+    func checkForAppUpdate() async {
+        guard let current = UpdateChecker.currentVersion() else { return }
+        let now = Date().timeIntervalSince1970
+        if now - preferences.double(forKey: "lastUpdateCheckAt") < 24 * 60 * 60 { return }
+        var request = URLRequest(url: URL(string: "https://api.github.com/repos/ZexinLiu725/music-bridge/releases?per_page=10")!)
+        request.timeoutInterval = 15
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+        preferences.set(now, forKey: "lastUpdateCheckAt")
+        guard let release = UpdateChecker.pickAppRelease(from: data),
+              UpdateChecker.isNewer((release.major, release.minor), than: current),
+              preferences.string(forKey: "dismissedUpdateTag") != release.tag else { return }
+        availableUpdate = release
+    }
+
+    func dismissUpdate() {
+        if let update = availableUpdate {
+            preferences.set(update.tag, forKey: "dismissedUpdateTag")
+        }
+        availableUpdate = nil
     }
 
     var canImport: Bool { device?.canImport == true && !deviceIOFailure && !loadingLocalState && !busy && !importing && !shutDown }

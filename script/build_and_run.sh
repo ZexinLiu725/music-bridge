@@ -3,6 +3,16 @@ set -euo pipefail
 BRIDGE_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MODE="${1:-run}"
 APP="$BRIDGE_ROOT/dist/MusicBridgeApp.app"
+# The user-facing version lives in the repo-root VERSION file and is
+# stamped into the bundle below: the settings page shows it and the
+# update check compares against it, so a release is not a release
+# until VERSION is bumped. Build number follows the release-tag
+# scheme (8.2 -> 82).
+APP_VERSION="$(tr -d '[:space:]' < "$BRIDGE_ROOT/VERSION")"
+APP_MAJOR="${APP_VERSION%%.*}"
+APP_MINOR="${APP_VERSION##*.}"
+[[ "$APP_MINOR" == "$APP_VERSION" ]] && APP_MINOR="0"
+APP_BUILD=$((APP_MAJOR * 10 + APP_MINOR))
 # SwiftBuild (the default build system) fails to initialize on this machine
 # with "Unknown error parsing property list" before generating any file, so
 # builds pin the native build system until that toolchain issue is resolved.
@@ -17,11 +27,13 @@ cp "$BIN" "$APP/Contents/MacOS/MusicBridgeApp"
 if [[ -f "$BRIDGE_ROOT/MacApp/Resources/MusicBridgeIcon.png" ]]; then
   cp "$BRIDGE_ROOT/MacApp/Resources/MusicBridgeIcon.png" "$APP/Contents/Resources/MusicBridgeIcon.png"
 fi
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>MusicBridgeApp</string>
+<key>CFBundleShortVersionString</key><string>$APP_VERSION</string>
+<key>CFBundleVersion</key><string>$APP_BUILD</string>
 <key>CFBundleIdentifier</key><string>cn.unmeta.musicbridge.rebuilt</string>
 <key>CFBundleName</key><string>Music Bridge</string>
 <key>CFBundlePackageType</key><string>APPL</string>
