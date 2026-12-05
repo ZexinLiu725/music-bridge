@@ -1,5 +1,11 @@
 # 更新日志 / Changelog
 
+## [8.3] — 2026-12-05
+
+### 修复 / Fixed
+- 登录成功后状态不变绿：在登录窗口里输完账号密码、日志已经写了登录成功，回到软件却还显示没登录，必须手动点一次「检查状态」才行（已收到 4 例）。原因是登录完成后软件只反复探测下载服务、却没人把服务启动起来。现在登录后会自动把服务拉起来并持续检测（最长约 15 分钟，覆盖输密码和等验证码的时间），登录一落地状态就自动变绿，不用再点。
+  Fixed the status light never turning green after a successful Apple login (4 reports): the post-login poll only probed the download service but never started it. The poll now starts the service once the login VM exits and keeps watching for about 15 minutes, so the status turns green on its own.
+
 ## [现行源码] — 2026-11-05
 
 版本 / Version: SwiftUI v4.3（bundle id `cn.unmeta.musicbridge.rebuilt`），提交 / commit `c199aa4`

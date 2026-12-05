@@ -798,8 +798,17 @@ final class BridgeModel: ObservableObject {
         log("已打开登录窗口：在窗口里输入 Apple ID、密码和验证码，完成后回到这里。")
         appleLoginPoll?.cancel()
         appleLoginPoll = Task { [weak self] in
-            for _ in 0..<60 {
+            // The probe alone can never turn the light green: after the
+            // login VM exits, nothing else starts the download service
+            // until a download begins. ensureAppleServiceRunning() is a
+            // no-op while any wrapper VM (the login one included) is up,
+            // so calling it on every pass is safe; once the login lands
+            // it starts the service and the probe sees it come ready.
+            // 180 passes ≈ 15 minutes: typing an Apple ID, password and
+            // a 2FA code regularly outlasted the old 60-pass window.
+            for _ in 0..<180 {
                 guard let self, !Task.isCancelled, !self.shutDown else { return }
+                self.ensureAppleServiceRunning()
                 await self.checkService()
                 if self.wrapperReady {
                     self.appleLoginNote = nil
