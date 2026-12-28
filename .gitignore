@@ -2,6 +2,9 @@
 !.gitignore
 !.gitattributes
 !/README.md
+!/VERSION
+!/CHANGELOG.md
+!/README.en.md
 !/README.zh-CN.md
 !/docs/
 !/docs/screenshots/

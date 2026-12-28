@@ -101,6 +101,66 @@ enum DownloadStrategy: String {
     case appleFirst, neteaseFirst
 }
 
+/// Pure guards for download loop detection, retry caps, and storefront precheck.
+enum DownloadLoopGuard {
+    static let maxAttempts = 3
+
+    static func backoffSeconds(attemptsUsed: Int) -> Int? {
+        switch attemptsUsed {
+        case 1: return 5
+        case 2: return 15
+        default: return nil
+        }
+    }
+
+    static func storefront(from urlString: String) -> String? {
+        guard let url = URL(string: urlString),
+              url.host == "music.apple.com" else { return nil }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        guard let first = parts.first, first.count == 2,
+              first.allSatisfy({ $0.isLetter }) else { return nil }
+        return first.lowercased()
+    }
+
+    static func configStorefront(from config: String) -> String? {
+        guard let range = config.range(
+            of: "(?m)^storefront:[ \\t]*\"?([A-Za-z]{2})\"?[ \\t]*$",
+            options: .regularExpression) else { return nil }
+        let line = config[range]
+        let code = line.split(separator: ":").last?
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"")))
+        return code?.lowercased()
+    }
+
+    struct ProgressLoopDetector {
+        private(set) var peak = 0.0
+        private(set) var resets = 0
+        private(set) var sawDecrypting = false
+
+        mutating func observe(percent: Double, decrypting: Bool) -> Bool {
+            if decrypting { sawDecrypting = true }
+            if percent >= peak {
+                peak = percent
+                return false
+            }
+            if sawDecrypting, peak >= 8, percent <= peak - 5 {
+                resets += 1
+                peak = percent
+                return resets >= 2
+            }
+            return false
+        }
+    }
+}
+
+enum FolderImportPresentation: String, CaseIterable, Identifiable {
+    case keepOriginal = "保持原专辑"
+    case playlistOnly = "仅建播放列表"
+    case coverFlowAlbum = "Cover Flow 专辑"
+
+    var id: String { rawValue }
+}
+
 @MainActor
 final class BridgeModel: ObservableObject {
     @Published var source = ""
@@ -128,6 +188,10 @@ final class BridgeModel: ObservableObject {
     @Published private(set) var checkingDevice = false
     @Published private(set) var loadingLocalState = false
     @Published var importMode: IPodImportMode = .automatic
+    @Published private(set) var selectedFolderURL: URL?
+    @Published private(set) var selectedFolderTrackCount = 0
+    @Published private(set) var selectedFolderBytes: Int64 = 0
+    @Published var folderPresentation: FolderImportPresentation = .coverFlowAlbum
     @Published var nativePresentation: NativeImportPresentation?
     @Published var rockboxPreview: RockboxImportPreview?
     @Published var compatibilityDetails = false
@@ -182,7 +246,10 @@ final class BridgeModel: ObservableObject {
     @Published private(set) var componentsMissing = false
     /// True while the components pack is being downloaded or laid down.
     @Published private(set) var provisioning = false
+    @Published private(set) var provisionProgress: Double = 0
+    @Published private(set) var hasComponentResumeData = false
     private var provisionTask: Task<Void, Never>?
+    private var activeProvisionDownload: URLSessionDownloadTask?
     private var provisionProgressObservation: NSKeyValueObservation?
     @Published var fallbackEnabled: Bool {
         didSet { preferences.set(fallbackEnabled, forKey: "fallbackSourceEnabled") }
@@ -211,7 +278,10 @@ final class BridgeModel: ObservableObject {
     private var generation = UUID()
     private var snapshot: [URL: FileSignature] = [:]
     private var progressMonitor: Task<Void, Never>?
-    private var downloadJob: DownloadJob?
+    @Published private(set) var currentJob: DownloadJob?
+    private var downloadJob: DownloadJob? {
+        didSet { currentJob = downloadJob }
+    }
     /// Why NetEase could not serve a track in NetEase-first mode, keyed by
     /// track ID, so wrap-up can annotate the ledger instead of retrying a
     /// download that cannot succeed.
@@ -222,6 +292,8 @@ final class BridgeModel: ObservableObject {
     private var appleLoginPoll: Task<Void, Never>?
     private var appleServiceProcess: Process?
     private var songTimedOut = false
+    private var songLoopFailure = false
+    private var loopDetector = DownloadLoopGuard.ProgressLoopDetector()
     private var lastDownloadActivity = Date()
     private let preferences: UserDefaults
     private let deviceProvider: () -> [IPodDevice]
@@ -686,6 +758,7 @@ final class BridgeModel: ObservableObject {
         if !files.fileExists(atPath: wrapperDir.appendingPathComponent("start-local.sh").path) { missing.append("解密服务启动脚本") }
         if files.fileExists(atPath: wrapperDir.appendingPathComponent("login-local.sh").path), !dataDiskValid() { missing.append("登录数据盘") }
         componentsMissing = !missing.isEmpty || !files.fileExists(atPath: wrapperDir.appendingPathComponent("login-local.sh").path)
+        hasComponentResumeData = files.fileExists(atPath: componentsResumeFile.path)
         if !missing.isEmpty {
             wrapperReady = false
             connectionDetail = "组件缺失：\(missing.joined(separator: "、"))"
@@ -905,38 +978,71 @@ final class BridgeModel: ObservableObject {
             return
         }
         provisioning = true
-        appleLoginNote = "正在下载组件包…"
+        provisionProgress = 0
+        appleLoginNote = hasComponentResumeData ? "正在从断点续传组件包…" : "正在下载组件包…"
         provisionTask?.cancel()
         provisionTask = Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.downloadAndInstallComponents()
                 self.provisioning = false
-                self.appleLoginNote = "组件已备齐，现在点「登录 Apple 账号」就能登录了。"
+                self.provisionProgress = 1
+                self.hasComponentResumeData = false
+                self.appleLoginNote = "组件已就绪，现在可登录 Apple 账号。"
                 self.log("组件包已下载并安装完成。")
                 await self.checkService()
+            } catch is CancellationError {
+                self.provisioning = false
+                self.appleLoginNote = "已暂停下载，进度已保存，随时可继续续传。"
+                self.log("组件下载已暂停（断点已保留）。")
             } catch {
                 self.provisioning = false
-                self.appleLoginNote = "组件没能备齐：\(error.localizedDescription)。检查网络后再点一次「一键备齐组件」。"
+                self.appleLoginNote = "下载中断：\(error.localizedDescription)。进度已保留，点一次即可续传。"
                 self.log("组件安装失败：\(error.localizedDescription)")
             }
         }
     }
 
+    func cancelProvisioning() {
+        guard provisioning else { return }
+        let resumeFile = componentsResumeFile
+        if let task = activeProvisionDownload {
+            task.cancel { data in
+                if let data, !data.isEmpty {
+                    try? FileManager.default.createDirectory(at: resumeFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? data.write(to: resumeFile, options: .atomic)
+                }
+            }
+            activeProvisionDownload = nil
+        }
+        provisionTask?.cancel()
+        provisioning = false
+        hasComponentResumeData = FileManager.default.fileExists(atPath: resumeFile.path)
+        appleLoginNote = "已暂停下载，随时可从断点继续。"
+    }
+
+    private var componentsResumeFile: URL {
+        componentsRoot.appendingPathComponent("work/components-pack.resume")
+    }
+
     private func downloadAndInstallComponents() async throws {
-        let packURL = URL(string: "https://github.com/ZexinLiu725/music-bridge/releases/download/components-5/music-bridge-components.zip")!
-        let expectedSHA256 = "d0e64736e0c457bbbd6aca0371b23664ba54a00042cc79fdcf80321e29310186"
+        let packURL = URL(string: "https://github.com/ZexinLiu725/music-bridge/releases/download/components-6/music-bridge-components.zip")!
+        let expectedSHA256 = "a481036133168c6001704e0c9ee05f17cef3662308a283fb58ccf102bdc39b5a"
         let fm = FileManager.default
         let staging = fm.temporaryDirectory.appendingPathComponent("music-bridge-components-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: staging) }
         let zipURL = staging.appendingPathComponent("components.zip")
         let (downloaded, response) = try await downloadPackWithProgress(from: packURL)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw NSError(domain: "MusicBridge", code: 1, userInfo: [NSLocalizedDescriptionKey: "组件包下载失败（服务器没有返回文件）"])
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 || status == 206 else {
+            throw NSError(domain: "MusicBridge", code: 1, userInfo: [NSLocalizedDescriptionKey: "组件包下载失败（HTTP \(status)）"])
         }
         try fm.moveItem(at: downloaded, to: zipURL)
-        appleLoginNote = "组件包下载完成，正在校验安装…"
+        try? fm.removeItem(at: componentsResumeFile)
+        hasComponentResumeData = false
+        provisionProgress = 0.92
+        appleLoginNote = "下载完成，正在校验 SHA-256 并解压…"
         if !expectedSHA256.isEmpty, expectedSHA256 != "COMPONENTS_SHA256_PLACEHOLDER" {
             let digest = try sha256Hex(of: zipURL)
             guard digest == expectedSHA256 else {
@@ -1023,18 +1129,24 @@ final class BridgeModel: ObservableObject {
     /// used to sit at "正在下载组件包…" for the whole transfer, which
     /// on a slow connection looks exactly like a hang.
     private func downloadPackWithProgress(from url: URL) async throws -> (URL, URLResponse) {
-        try await withCheckedThrowingContinuation { continuation in
-            let task = URLSession.shared.downloadTask(with: url) { location, response, error in
+        let resumeFile = componentsResumeFile
+        let resumeData = try? Data(contentsOf: resumeFile)
+        return try await withCheckedThrowingContinuation { continuation in
+            let handler: @Sendable (URL?, URLResponse?, Error?) -> Void = { [weak self] location, response, error in
                 if let error {
+                    let nsError = error as NSError
+                    if let saved = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data, !saved.isEmpty {
+                        try? FileManager.default.createDirectory(at: resumeFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try? saved.write(to: resumeFile, options: .atomic)
+                        Task { @MainActor in self?.hasComponentResumeData = true }
+                    }
                     continuation.resume(throwing: error)
                     return
                 }
                 guard let location, let response else {
-                    continuation.resume(throwing: NSError(domain: "MusicBridge", code: 5, userInfo: [NSLocalizedDescriptionKey: "组件包下载失败（服务器没有返回文件）"]))
+                    continuation.resume(throwing: NSError(domain: "MusicBridge", code: 5, userInfo: [NSLocalizedDescriptionKey: "组件包下载失败（服务器未返回文件）"]))
                     return
                 }
-                // Completion-handler downloads are deleted when the
-                // handler returns, so move the file out first.
                 let kept = FileManager.default.temporaryDirectory.appendingPathComponent("music-bridge-pack-\(UUID().uuidString).zip")
                 do {
                     try FileManager.default.moveItem(at: location, to: kept)
@@ -1043,14 +1155,28 @@ final class BridgeModel: ObservableObject {
                     continuation.resume(throwing: error)
                 }
             }
+            let task: URLSessionDownloadTask
+            if let resumeData, !resumeData.isEmpty {
+                task = URLSession.shared.downloadTask(withResumeData: resumeData, completionHandler: handler)
+            } else {
+                task = URLSession.shared.downloadTask(with: url, completionHandler: handler)
+            }
             let observation = task.progress.observe(\.fractionCompleted, options: [.new]) { [weak self] progress, _ in
+                let fraction = min(0.9, max(0, progress.fractionCompleted * 0.9))
                 let percent = Int(progress.fractionCompleted * 100)
+                let doneMB = Double(progress.completedUnitCount) / 1_048_576
+                let totalMB = Double(progress.totalUnitCount) / 1_048_576
                 Task { @MainActor [weak self] in
-                    guard let self, self.provisioning,
-                          self.appleLoginNote?.hasPrefix("正在下载组件包") == true else { return }
-                    self.appleLoginNote = "正在下载组件包… \(percent)%"
+                    guard let self, self.provisioning else { return }
+                    self.provisionProgress = fraction
+                    if totalMB > 1 {
+                        self.appleLoginNote = String(format: "正在下载组件包… %.1f / %.1f MB（%d%%）", doneMB, totalMB, percent)
+                    } else {
+                        self.appleLoginNote = "正在下载组件包… \(percent)%"
+                    }
                 }
             }
+            activeProvisionDownload = task
             provisionProgressObservation = observation
             task.resume()
         }
@@ -1313,20 +1439,46 @@ proxy: ""
 
     private func receive(_ line: String) {
         guard busy else { return }
-        lastDownloadActivity = Date()
+        let decrypting = line.localizedCaseInsensitiveContains("decrypting")
+        var percentValue: Double?
+        if let range = line.range(of: "(?<![0-9])\\d{1,3}%", options: .regularExpression),
+           let value = Double(line[range].dropLast()) {
+            percentValue = min(100, max(0, value))
+        }
+        // Reset per-track loop detector whenever amdl advances to the next track
+        // in a whole-playlist / whole-album run, so normal track transitions never
+        // false-trigger, while a single stuck track (0-11% loop) is still caught.
+        if let range = line.range(of: "Track \\d+ of \\d+", options: .regularExpression) {
+            let words = line[range].split(separator: " ")
+            if let current = Int(words[1]), let total = Int(words[3]) {
+                queue = total
+                taskDetail = "正在处理 · \(current) / \(total)（本次新增 \(completed) 首）"
+                loopDetector = DownloadLoopGuard.ProgressLoopDetector()
+                lastDownloadActivity = Date()
+            }
+        }
+        // Progress that only repeats or falls back must not refresh the idle watchdog.
+        if percentValue == nil || percentValue! > loopDetector.peak {
+            lastDownloadActivity = Date()
+        }
         // Do not surface raw subprocess output: it may contain account/session values.
         if line.localizedCaseInsensitiveContains("temari library error") {
             downloadIssue = "下载器缺少可用的 Temari 动态库，尚未下载歌曲。"
         }
-        if let range = line.range(of: "Track \\d+ of \\d+", options: .regularExpression) {
-            let words = line[range].split(separator: " ")
-            if let current = Int(words[1]), let total = Int(words[3]) {
-                queue = total; taskDetail = "正在处理 · \(current) / \(total)"
+        if let percentValue {
+            percent = percentValue
+            if jobCurrentIndex != nil,
+               loopDetector.observe(percent: percentValue, decrypting: decrypting),
+               !songLoopFailure {
+                songLoopFailure = true
+                taskDetail = "封装进度反复回退，已终止当前阻塞任务"
+                log("封装失败：检测到进度反复回退循环，已快速终止并避免无限重试。")
+                runner.terminateCurrentDownload()
             }
+        } else if decrypting, jobCurrentIndex != nil {
+            _ = loopDetector.observe(percent: loopDetector.peak, decrypting: true)
         }
-        if let range = line.range(of: "(?<![0-9])\\d{1,3}%", options: .regularExpression),
-           let value = Double(line[range].dropLast()) { percent = min(100, max(0, value)) }
-        if line.localizedCaseInsensitiveContains("decrypting") { taskDetail = "正在封装音频" }
+        if decrypting, !songLoopFailure { taskDetail = "正在封装音频" }
     }
 
     private func monitorDownloadedFiles() {
@@ -1365,24 +1517,48 @@ proxy: ""
         let directory = root
         let baseline = jobBaseline
         let timedOut = songTimedOut
+        let loopFailure = songLoopFailure
+        let isBatchAppleList = pendingPlaylist == nil
         workflow = Task {
             let scan = Task.detached(priority: .utility) { service.changedAudioFiles(in: directory, comparedTo: baseline) }
             let changed = await withTaskCancellationHandler(operation: { await scan.value }, onCancel: { scan.cancel() })
             guard !Task.isCancelled, session == generation, !shutDown else { return }
             if let downloadIssue { fail("下载未确认完成", downloadIssue); return }
             guard var job = downloadJob, let idx = jobCurrentIndex, job.entries.indices.contains(idx) else { wrapUpDownload(); return }
-            if timedOut {
-                job.entries[idx].state = .timedOut
-                job.entries[idx].detail = "长时间无进展，已自动跳过"
-                log("超时跳过：\(job.entries[idx].title)")
-            } else if status != 0 {
-                job.entries[idx].state = .failed
-                job.entries[idx].detail = "下载器退出代码 \(status)"
-                log("下载失败：\(job.entries[idx].title)（退出代码 \(status)）")
-            } else if changed.isEmpty {
-                job.entries[idx].state = .failed
-                job.entries[idx].detail = "未发现新文件"
-                log("下载失败：\(job.entries[idx].title)（未发现新文件）")
+            var retryDelay: Int?
+            if loopFailure {
+                // Terminal on first sight: retrying immediately only loops again.
+                job.entries[idx].state = isBatchAppleList && !changed.isEmpty ? .downloaded : .failed
+                job.entries[idx].detail = isBatchAppleList
+                    ? "本次新增 \(changed.count) 首；部分曲目封装循环已终止（未重复重来）"
+                    : "封装失败：进度反复回退循环，已终止且不再重试"
+                log(isBatchAppleList
+                    ? "整单下载已安全止损：已保留本次新增 \(changed.count) 首，部分曲目因封装循环已终止。"
+                    : "封装失败：\(job.entries[idx].title)（进度反复回退循环，已终止，不再重试）")
+            } else if isBatchAppleList && !changed.isEmpty {
+                // Whole Apple playlist/album produced new tracks: never restart the entire
+                // playlist from track 1 even if some tracks returned non-zero or timed out.
+                job.entries[idx].state = .downloaded
+                job.entries[idx].detail = status == 0 && !timedOut
+                    ? "新增 \(changed.count) 首"
+                    : "新增 \(changed.count) 首；部分曲目未能下载（已跳过，未重头循环）"
+                if status != 0 || timedOut {
+                    log("整单下载结束：本次新增 \(changed.count) 首；部分曲目因区域/版权或超时未能下载。")
+                }
+            } else if timedOut || status != 0 || changed.isEmpty {
+                let reason = timedOut ? "长时间无进展"
+                    : (status != 0 ? "下载器退出代码 \(status)" : "未发现新文件")
+                let attempts = job.entries[idx].attempts
+                if !isBatchAppleList, let backoff = DownloadLoopGuard.backoffSeconds(attemptsUsed: attempts) {
+                    job.entries[idx].state = .pending
+                    job.entries[idx].detail = "\(reason)；第 \(attempts) 次失败，\(backoff) 秒后重试（上限 \(DownloadLoopGuard.maxAttempts) 次）"
+                    log("下载未成功：\(job.entries[idx].title)（\(reason)），\(backoff) 秒后重试第 \(attempts + 1) 次。")
+                    retryDelay = backoff
+                } else {
+                    job.entries[idx].state = timedOut ? .timedOut : .failed
+                    job.entries[idx].detail = "\(reason)；已停止重试"
+                    log("下载失败：\(job.entries[idx].title)（\(reason)）")
+                }
             } else {
                 job.entries[idx].state = .downloaded
                 job.entries[idx].detail = changed.map { $0.url.lastPathComponent }.joined(separator: "、")
@@ -1391,6 +1567,12 @@ proxy: ""
             downloadJob = job
             persistJob()
             jobCurrentIndex = nil
+            if let retryDelay {
+                phase = "等待重试"
+                taskDetail = "\(retryDelay) 秒后重试：\(job.entries[idx].title)"
+                do { try await Task.sleep(for: .seconds(retryDelay)) } catch { return }
+                guard !Task.isCancelled, session == generation, !shutDown, busy else { return }
+            }
             startNextJobSong(session: session)
         }
     }
@@ -1407,7 +1589,16 @@ proxy: ""
         persistJob()
         jobCurrentIndex = idx
         songTimedOut = false
+        songLoopFailure = false
+        loopDetector = DownloadLoopGuard.ProgressLoopDetector()
+        percent = 0
         lastDownloadActivity = Date()
+        if let linkRegion = DownloadLoopGuard.storefront(from: url),
+           let config = try? String(contentsOf: root.appendingPathComponent("config.yaml"), encoding: .utf8),
+           let configRegion = DownloadLoopGuard.configStorefront(from: config),
+           linkRegion != configRegion {
+            log("地区预检：\(job.entries[idx].title) 链接为 \(linkRegion) 区，当前配置为 \(configRegion) 区；若账号不在 \(linkRegion) 区，部分曲目可能不可用。")
+        }
         let total = job.entries.filter { $0.url != nil }.count
         let done = job.entries.filter { $0.state == .downloaded }.count
         phase = "正在下载"
@@ -1796,8 +1987,13 @@ proxy: ""
         panel.prompt = "解码"
         panel.message = "选择官方客户端下载的 .ncm 文件或所在文件夹"
         guard panel.runModal() == .OK else { return }
+        importNCM(urls: panel.urls)
+    }
+
+    func importNCM(urls: [URL]) {
+        guard !busy, !importing, !loadingLocalState, !shutDown else { return }
         var sources: [URL] = []
-        for url in panel.urls {
+        for url in urls {
             var isDirectory: ObjCBool = false
             if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
                 if let walker = FileManager.default.enumerator(at: url, includingPropertiesForKeys: nil) {
@@ -1909,6 +2105,270 @@ proxy: ""
                 importing = false
                 if IPodImporter.isDeviceIOError(error) { deviceIOFailure = true }
                 fail("导入预览未完成", error.localizedDescription)
+            }
+        }
+    }
+
+    func chooseImportFolder() {
+        guard !busy, !importing, !loadingLocalState, !shutDown else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择文件夹"
+        panel.message = "选择包含音乐文件的本地文件夹，导入时会保留原有曲库并自动去重"
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        selectImportFolder(folder)
+    }
+
+    func selectImportFolder(_ url: URL) {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return }
+        selectedFolderURL = url
+        selectedFolderTrackCount = 0
+        selectedFolderBytes = 0
+        let targetURL = url
+        Task.detached(priority: .utility) {
+            let scanned = Self.scanAudioFiles(in: targetURL)
+            let totalBytes = scanned.reduce(Int64(0)) { sum, item in
+                let size = (try? item.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                return sum + Int64(size)
+            }
+            await MainActor.run { [weak self] in
+                guard let self, self.selectedFolderURL == targetURL else { return }
+                self.selectedFolderTrackCount = scanned.count
+                self.selectedFolderBytes = totalBytes
+            }
+        }
+    }
+
+    func clearImportFolder() {
+        selectedFolderURL = nil
+        selectedFolderTrackCount = 0
+        selectedFolderBytes = 0
+    }
+
+    nonisolated private static func scanAudioFiles(in folder: URL) -> [URL] {
+        let exts: Set<String> = ["m4a", "flac", "mp3", "alac", "aac", "wav", "aiff", "aif"]
+        guard let enumerator = FileManager.default.enumerator(
+            at: folder,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        var result: [URL] = []
+        for case let url as URL in enumerator {
+            let name = url.lastPathComponent
+            if name.hasPrefix("._") { continue }
+            guard exts.contains(url.pathExtension.lowercased()) else { continue }
+            if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                result.append(url)
+            }
+        }
+        return result.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    }
+
+    nonisolated private static func stageCoverFlowAlbumCopies(
+        urls: [URL],
+        folder: URL,
+        albumName: String,
+        workRoot: URL
+    ) throws -> [(url: URL, root: URL)] {
+        let fm = FileManager.default
+        let safeFolder = albumName.components(separatedBy: CharacterSet(charactersIn: "/\\:")).joined(separator: "_")
+        let stageRoot = workRoot.appendingPathComponent("work/folder-stage/\(safeFolder)", isDirectory: true)
+        if fm.fileExists(atPath: stageRoot.path) { try fm.removeItem(at: stageRoot) }
+        let albumDir = stageRoot.appendingPathComponent(safeFolder, isDirectory: true)
+        try fm.createDirectory(at: albumDir, withIntermediateDirectories: true)
+
+        // Pick a unified Cover Flow artwork if the folder includes cover.jpg / cover.png
+        let coverCandidates = ["cover.jpg", "cover.jpeg", "cover.png", "folder.jpg", "folder.png"]
+        let sharedCover = coverCandidates
+            .map { folder.appendingPathComponent($0) }
+            .first { fm.fileExists(atPath: $0.path) }
+        if let sharedCover {
+            try? fm.copyItem(at: sharedCover, to: albumDir.appendingPathComponent("cover.\(sharedCover.pathExtension.lowercased())"))
+        }
+
+        let ffmpegPath = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+            .first { fm.isExecutableFile(atPath: $0) }
+
+        var staged: [(url: URL, root: URL)] = []
+        for (idx, sourceURL) in urls.enumerated() {
+            let ext = sourceURL.pathExtension
+            let dest = albumDir.appendingPathComponent(sourceURL.lastPathComponent)
+            if let ffmpegPath, ["m4a", "flac", "mp3", "aac", "alac", "aiff", "aif"].contains(ext.lowercased()) {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: ffmpegPath)
+                var args = [
+                    "-v", "error", "-y",
+                    "-i", sourceURL.path
+                ]
+                if let sharedCover {
+                    args += ["-i", sharedCover.path, "-map", "0:a", "-map", "1:v", "-c", "copy", "-disposition:v:0", "attached_pic"]
+                } else {
+                    args += ["-map", "0", "-c", "copy"]
+                }
+                args += [
+                    "-metadata", "album=\(albumName)",
+                    "-metadata", "album_artist=\(albumName)",
+                    "-metadata", "track=\(idx + 1)/\(urls.count)",
+                    dest.path
+                ]
+                proc.arguments = args
+                proc.standardInput = FileHandle.nullDevice
+                try proc.run()
+                proc.waitUntilExit()
+                if proc.terminationStatus == 0 && fm.fileExists(atPath: dest.path) {
+                    staged.append((url: dest, root: stageRoot))
+                    continue
+                }
+            }
+            if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+            try fm.copyItem(at: sourceURL, to: dest)
+            staged.append((url: dest, root: stageRoot))
+        }
+        return staged
+    }
+
+    func importSelectedFolder() {
+        guard !busy, !importing, !loadingLocalState, !shutDown else { return }
+        guard let folder = selectedFolderURL else {
+            chooseImportFolder()
+            return
+        }
+        refreshDevice()
+        guard let target = device else { return }
+        guard target.canImport else {
+            fail("设备暂时无法导入", "请确认 iPod 已以可写方式挂载后重试。")
+            return
+        }
+        if needsNativeInitialization {
+            nativeInitializationAcknowledged = false
+            selectedProfileID = target.identity.profile?.id ?? IPodKnowledge.defaultImportProfileID
+            if !target.identity.allowsManualProfile(selectedProfileID), target.identity.profileID != selectedProfileID {
+                selectedProfileID = IPodKnowledge.profiles.first(where: { target.identity.allowsManualProfile($0.id) })?.id ?? ""
+            }
+            nativePresentation = .initialize(NativeInitializationRequest(device: target))
+            return
+        }
+        guard let mode = resolvedImportMode else {
+            fail("导入方式不可用", "设备未检测到所选音乐库，请切换导入方式。")
+            return
+        }
+        let folderName = folder.lastPathComponent
+        let presentation = folderPresentation
+        let directory = root
+        let session = generation
+        importing = true; failed = false; percent = 0; queue = nil; completed = 0; skipped = 0
+        phase = presentation == .coverFlowAlbum ? "生成 Cover Flow 合集" : "扫描文件夹"
+        taskTitle = folderName
+        taskDetail = presentation == .coverFlowAlbum
+            ? "正在生成不伤原文件的 Cover Flow 专辑副本并核对设备曲库"
+            : "正在核对曲目规格与设备已有曲库，预览后再确认写入"
+
+        if mode == .native {
+            workflow = Task {
+                do {
+                    let plan = try await Task.detached(priority: .userInitiated) { [self] in
+                        let urls = Self.scanAudioFiles(in: folder)
+                        guard !urls.isEmpty else {
+                            throw NSError(domain: "MusicBridge", code: 1, userInfo: [NSLocalizedDescriptionKey: "所选文件夹里没有找到可导入的音频文件。"])
+                        }
+                        let filePairs: [(url: URL, root: URL)]
+                        if presentation == .coverFlowAlbum {
+                            filePairs = try Self.stageCoverFlowAlbumCopies(urls: urls, folder: folder, albumName: folderName, workRoot: directory)
+                        } else {
+                            let parentRoot = folder.deletingLastPathComponent()
+                            filePairs = urls.map { (url: $0, root: parentRoot) }
+                        }
+                        let syntheticPlaylist: PlaylistSelection? = presentation == .playlistOnly ? PlaylistSelection(
+                            id: "folder-" + folderName,
+                            name: folderName,
+                            sourceURL: folder,
+                            coverURL: folder,
+                            tracks: urls.map { PlaylistSong(title: $0.deletingPathExtension().lastPathComponent, artist: "") }
+                        ) : nil
+                        return try NativeIPodImporter(root: directory).prepare(
+                            files: filePairs,
+                            device: target,
+                            missing: 0,
+                            playlist: syntheticPlaylist
+                        ) { detail in
+                            DispatchQueue.main.async { [self] in
+                                guard self.generation == session, self.importing, !self.shutDown else { return }
+                                self.taskDetail = detail
+                            }
+                        }
+                    }.value
+                    guard !shutDown, generation == session else { return }
+                    importing = false
+                    refreshDevice()
+                    guard device?.matchesImportTarget(target) == true else { throw NativeImportError.libraryChanged }
+                    nativeTask = NativeImportTask(plan: plan)
+                    queue = nativeTask?.total; phase = "等待确认原生导入"
+                    taskTitle = "预计新增 \(plan.summary.additions) 首 · 已有 \(plan.summary.existing) 首"
+                    taskDetail = "预览已完成，尚未写入设备"
+                    if plan.sourceCount == 0 {
+                        phase = "没有首轮兼容歌曲，等待选择"
+                        nativeReview = NativeConversionReview(plan: plan, imported: 0, existing: 0)
+                    } else {
+                        nativePlan = plan
+                    }
+                } catch {
+                    guard !shutDown, generation == session else { return }
+                    importing = false
+                    fail("文件夹原生导入预览未完成", error.localizedDescription)
+                }
+            }
+            return
+        }
+
+        // Rockbox folder import
+        workflow = Task {
+            do {
+                do {
+                    try await Task.detached(priority: .utility) { try IPodImporter().validateFilesystem(on: target) }.value
+                } catch {
+                    importing = false
+                    deviceIOFailure = true
+                    fail("iPod 目录无法读取", "已停止导入。请安全弹出后重新连接；若仍有输入/输出错误，请先检查设备文件系统。")
+                    return
+                }
+                let preview = try await Task.detached(priority: .userInitiated) {
+                    let urls = Self.scanAudioFiles(in: folder)
+                    guard !urls.isEmpty else {
+                        throw NSError(domain: "MusicBridge", code: 1, userInfo: [NSLocalizedDescriptionKey: "所选文件夹里没有找到可导入的音频文件。"])
+                    }
+                    let pairs: [(url: URL, root: URL)]
+                    if presentation == .coverFlowAlbum {
+                        pairs = try Self.stageCoverFlowAlbumCopies(urls: urls, folder: folder, albumName: folderName, workRoot: directory)
+                    } else {
+                        let parentRoot = folder.deletingLastPathComponent()
+                        pairs = urls.map { (url: $0, root: parentRoot) }
+                    }
+                    return try IPodImporter().preview(
+                        pairs,
+                        device: target,
+                        playlistName: presentation == .playlistOnly ? folderName : nil,
+                        playlistID: presentation == .playlistOnly ? ("folder-" + folderName) : nil,
+                        missing: 0
+                    )
+                }.value
+                guard !shutDown, generation == session else { return }
+                importing = false
+                refreshDevice()
+                guard device?.matchesImportTarget(target) == true else {
+                    fail("设备状态已变化", "导入前设备发生变化，已取消本次写入。")
+                    return
+                }
+                rockboxPreview = preview
+                phase = "等待确认 Rockbox 导入"
+                taskTitle = "\(folderName) · 可处理 \(preview.ready.count) 首"
+                taskDetail = "预览已完成，确认后才会写入设备"
+            } catch {
+                guard !shutDown, generation == session else { return }
+                importing = false
+                fail("文件夹导入预览未完成", error.localizedDescription)
             }
         }
     }

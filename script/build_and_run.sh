@@ -24,9 +24,12 @@ while IFS= read -r pid; do
 done < <(pgrep -f "^$APP/Contents/MacOS/MusicBridgeApp$" || true)
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/MusicBridgeApp"
-if [[ -f "$BRIDGE_ROOT/MacApp/Resources/MusicBridgeIcon.png" ]]; then
-  cp "$BRIDGE_ROOT/MacApp/Resources/MusicBridgeIcon.png" "$APP/Contents/Resources/MusicBridgeIcon.png"
+if [[ -d "$BRIDGE_ROOT/MacApp/Resources" ]]; then
+  cp -f "$BRIDGE_ROOT/MacApp/Resources/"*.png "$APP/Contents/Resources/" 2>/dev/null || true
 fi
+# Native-library helper must travel inside the app: release users have
+# no project checkout for script/native_library.cjs to resolve from.
+cp -f "$BRIDGE_ROOT/script/native_library.cjs" "$APP/Contents/Resources/native_library.cjs"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

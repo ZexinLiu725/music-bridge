@@ -72,6 +72,29 @@ struct BridgeChecks {
         // The default tier has been lossless (48 kHz cap) since
         // 2026-11-05; this block used to expect the old hi-res default.
         precondition(model.quality == .lossless)
+        // Download loop guard & multi-region Apple Music playlist recognition:
+        var loopDetector = DownloadLoopGuard.ProgressLoopDetector()
+        var loopTripped = false
+        for value in [0.0, 5, 11, 0, 6, 11, 0] {
+            if loopDetector.observe(percent: value, decrypting: true) { loopTripped = true }
+        }
+        precondition(loopTripped && loopDetector.resets >= 2)
+        var healthyDetector = DownloadLoopGuard.ProgressLoopDetector()
+        for value in [0.0, 11, 40, 80, 100] {
+            precondition(!healthyDetector.observe(percent: value, decrypting: true))
+        }
+        var oneResetDetector = DownloadLoopGuard.ProgressLoopDetector()
+        for value in [0.0, 11, 0, 50, 100] {
+            precondition(!oneResetDetector.observe(percent: value, decrypting: true))
+        }
+        precondition(DownloadLoopGuard.maxAttempts == 3)
+        precondition(DownloadLoopGuard.backoffSeconds(attemptsUsed: 1) == 5)
+        precondition(DownloadLoopGuard.backoffSeconds(attemptsUsed: 2) == 15)
+        precondition(DownloadLoopGuard.backoffSeconds(attemptsUsed: 3) == nil)
+        let myPlaylist = "https://music.apple.com/my/playlist/kpop-fav/pl.u-NpXmmWGI4xNooWP"
+        precondition(PlaylistSource.identify(myPlaylist) == .apple)
+        precondition(DownloadLoopGuard.storefront(from: myPlaylist) == "my")
+        precondition(DownloadLoopGuard.configStorefront(from: "storefront: \"cn\"\n") == "cn")
         let wrapper = URL(string: "http://127.0.0.1:12340")!
         let urls = ["https://music.apple.com/cn/playlist/example/pl.abc"]
         let defaultArguments = DownloaderRunner.arguments(urls: urls, wrapperURL: wrapper, quality: model.quality)
@@ -242,8 +265,8 @@ struct BridgeChecks {
         precondition(tags["title"] == "歌曲2" && tags["artist"] == "歌手2")
         let streams = object["streams"] as! [[String: Any]]
         precondition(streams.contains { $0["codec_name"] as? String == "alac" })
-        precondition(manager.fileExists(atPath: prepared.files[0].url.deletingLastPathComponent().appendingPathComponent("cover.jpg").path))
-        precondition(!manager.fileExists(atPath: prepared.files[1].url.deletingLastPathComponent().appendingPathComponent("cover.jpg").path))
+        precondition(manager.fileExists(atPath: prepared.files[0].url.deletingPathExtension().appendingPathExtension("jpg").path))
+        precondition(!manager.fileExists(atPath: prepared.files[1].url.deletingPathExtension().appendingPathExtension("jpg").path))
         let preparedBytes = try Data(contentsOf: prepared.files[0].url)
         let sourceBytes = try Data(contentsOf: downloads.appendingPathComponent("2.m4a"))
         precondition(preparedBytes == sourceBytes)

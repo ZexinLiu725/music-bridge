@@ -1,5 +1,29 @@
 # 更新日志 / Changelog
 
+## [9.0] — 2026-12-28
+
+### 新增 / Added
+- 全新六页界面：主页、队列、资料库、导入 iPod、NCM 解码、设置，侧边栏导航，窗口加大到 1120×720。队列页可按全部 / 进行中 / 已完成 / 跳过与异常筛选，跳过的曲目给出候选匹配供人工复核，也可走网易云补下；资料库页可搜索本地已下载曲目；NCM 解码页支持把 .ncm 文件或文件夹拖进来直接解码。
+  New six-page interface (Home, Queue, Library, Import iPod, NCM Decode, Settings) with sidebar navigation and a larger 1120×720 window. The queue filters by all / active / done / skipped-and-failed, skipped tracks show match candidates for manual review with a NetEase fallback, the library page searches local downloads, and .ncm files or folders can be dropped onto the decode page.
+- 导入页新增本地文件夹导入：选文件夹先预览再导入，三种呈现方式可选——保持原专辑、仅建播放列表、Cover Flow 专辑（统一封面生成合集）；导入页按识别到的型号显示 iPod classic / Video / nano 机身图。
+  Local folder import on the Import page with preview first and three presentation modes: keep original albums, playlist only, or Cover Flow album with unified artwork. The import page shows an iPod classic / Video / nano render matching the detected model.
+- 设置页分区：Apple 账号、网易云账号、音质与通道、封面与文件、组件与服务、运行日志、设备维护、关于。
+  Settings is split into sections: Apple account, NetEase account, quality & channels, artwork & files, components & services, logs, device maintenance, and About.
+
+### 修复 / Fixed
+- 原生导入辅助脚本 `native_library.cjs` 随 App 打包进 Contents/Resources，代码依次从项目 script/、App 内置资源、Application Support 查找；发布包不再依赖源码工程，原生曲库初始化与播放列表导入在干净机器上也能找到引擎，并补了回退路径回归检查。
+  The native-library helper `native_library.cjs` now ships inside the app bundle (Contents/Resources) with a root -> bundle -> Application Support fallback, so native library initialization and playlist import no longer depend on a source checkout; a regression check covers the fallback.
+- App 不在源码工程里运行时，数据统一落到 `~/MusicBridge`，不再把下载目录、work/ 与 config.yaml 撒在 App 旁边（桌面、下载文件夹等可写位置）。
+  When the app runs outside a source checkout, its data now goes to `~/MusicBridge` instead of scattering downloads, work/ and config.yaml next to the app bundle.
+- 下载卡在 0–11% 反复重试：新增进度循环检测，进度反复重置判定为卡死并终止该曲；每首最多尝试 3 次，退避 5 秒 / 15 秒，不再无限重试。
+  Downloads stuck looping between 0–11%: a progress-loop detector now terminates a track whose progress keeps resetting, with at most 3 attempts and 5s / 15s backoff instead of retrying forever.
+- 地区预检：Apple Music 链接的地区与本地配置不一致时在日志中提前提醒；配置里地区解析不再被引号和换行干扰。
+  Region precheck: warns in the log when an Apple Music link's storefront differs from the local config; config storefront parsing is no longer confused by quotes or newlines.
+- 组件包更新到 components-6，下载支持断点续传，可暂停后继续，也可取消备齐。
+  Component pack updated to components-6; its download supports resume after pausing and can be cancelled.
+- 仓库补齐 VERSION 文件（构建脚本一直依赖它打版本号，此前仓库里缺失导致源码构建直接失败）。
+  Added the missing VERSION file the build script stamps into the bundle; without it a source build failed immediately.
+
 ## [8.3] — 2026-12-05
 
 ### 修复 / Fixed

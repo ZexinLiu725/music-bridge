@@ -2,6 +2,42 @@ import Foundation
 
 enum NativeEngineChecks {
     static func run() throws {
+        // Regression check: release builds lack a source checkout's script/native_library.cjs
+        // and must fall back to Bundle.main Resources (and then Application Support).
+        do {
+            let fm = FileManager.default
+            let tempRoot = fm.temporaryDirectory.appendingPathComponent("NativeHelperResolve-\(UUID())", isDirectory: true)
+            try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tempRoot) }
+
+            let fakeRoot = tempRoot.appendingPathComponent("home-root", isDirectory: true)
+            let fakeBundleRes = tempRoot.appendingPathComponent("App.app/Contents/Resources/native_library.cjs")
+            let fakeAppSupport = tempRoot.appendingPathComponent("ApplicationSupport", isDirectory: true)
+            let fakeAppSupportHelper = fakeAppSupport.appendingPathComponent("MusicBridge/script/native_library.cjs")
+            let fakeRootHelper = fakeRoot.appendingPathComponent("script/native_library.cjs")
+
+            try fm.createDirectory(at: fakeRoot, withIntermediateDirectories: true)
+            try fm.createDirectory(at: fakeBundleRes.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createDirectory(at: fakeAppSupportHelper.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+            precondition(NativeLibraryService.resolveHelperURL(
+                root: fakeRoot, bundleResourceURL: fakeBundleRes, appSupportDirectory: fakeAppSupport) == nil)
+
+            try Data("app-support".utf8).write(to: fakeAppSupportHelper)
+            precondition(NativeLibraryService.resolveHelperURL(
+                root: fakeRoot, bundleResourceURL: fakeBundleRes, appSupportDirectory: fakeAppSupport) == fakeAppSupportHelper)
+
+            try Data("bundle".utf8).write(to: fakeBundleRes)
+            precondition(NativeLibraryService.resolveHelperURL(
+                root: fakeRoot, bundleResourceURL: fakeBundleRes, appSupportDirectory: fakeAppSupport) == fakeBundleRes)
+
+            try fm.createDirectory(at: fakeRootHelper.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("root".utf8).write(to: fakeRootHelper)
+            precondition(NativeLibraryService.resolveHelperURL(
+                root: fakeRoot, bundleResourceURL: fakeBundleRes, appSupportDirectory: fakeAppSupport) == fakeRootHelper)
+            print("PASS: native_library.cjs helper fallback resolution (root -> bundle -> Application Support)")
+        }
+
         let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         guard let engine = NativeIPodImporter(root: repo).engineURL() else {
             print("SKIP: real podkit contract checks (engine not installed)")

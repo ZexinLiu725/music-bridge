@@ -113,11 +113,29 @@ struct NativeLibraryService: Sendable {
         }
     }
 
+    static func resolveHelperURL(
+        root: URL,
+        bundleResourceURL: URL? = Bundle.main.url(forResource: "native_library", withExtension: "cjs"),
+        appSupportDirectory: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    ) -> URL? {
+        // Release builds bundle the helper in Contents/Resources; a
+        // source checkout keeps it under script/ at the project root.
+        // Without the bundle fallback, native import only worked on
+        // the builder's machine (regression vs v8.6 packaging).
+        let helperCandidates: [URL] = [
+            root.appendingPathComponent("script/native_library.cjs"),
+            bundleResourceURL,
+            appSupportDirectory?.appendingPathComponent("MusicBridge/script/native_library.cjs")
+        ].compactMap { $0 }
+        return helperCandidates.first(where: { FileManager.default.fileExists(atPath: $0.path) })
+    }
+
     private func invoke(_ input: [String: Any], device: IPodDevice) throws -> Data {
         try validateMount(device)
         let engine = try NativeIPodImporter(root: root).verifiedEngineURL()
-        let helper = root.appendingPathComponent("script/native_library.cjs")
-        guard FileManager.default.fileExists(atPath: helper.path) else { throw NativeImportError.missingEngine }
+        guard let helper = Self.resolveHelperURL(root: root) else {
+            throw NativeImportError.missingEngine
+        }
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("MusicBridgeLibrary-\(UUID())")
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: base) }

@@ -17,20 +17,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let bundleRoot = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+        let isSourceCheckout = FileManager.default.fileExists(
+            atPath: bundleRoot.appendingPathComponent("MacApp/Package.swift").path
+        )
         let project: URL
-        if FileManager.default.isWritableFile(atPath: bundleRoot.path) {
+        if isSourceCheckout && FileManager.default.isWritableFile(atPath: bundleRoot.path) {
             project = bundleRoot
         } else {
-            // Launched from a read-only place (disk image, /Applications):
-            // keep the app's data in a fixed folder in the home directory
-            // instead of failing every write.
+            // Launched outside a writable source checkout (e.g. /Applications,
+            // ~/Applications, Desktop, DMG): keep app data in ~/MusicBridge
+            // instead of scattering files next to the app bundle.
             project = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("MusicBridge", isDirectory: true)
             try? FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
         }
         model = BridgeModel(root: project)
         installMenus()
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 940, height: 640),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = "Music Bridge"
         window.titleVisibility = .hidden
@@ -44,13 +47,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.backgroundColor = SurfacePalette.windowNSColor
         window.appearance = NSAppearance(named: .aqua)
         window.hasShadow = true
-        window.contentMinSize = NSSize(width: 860, height: 580)
+        window.contentMinSize = NSSize(width: 940, height: 620)
         let host = NSHostingView(rootView: BridgeView(model: model))
-        host.wantsLayer = true
-        host.layer?.cornerRadius = 24
-        host.layer?.masksToBounds = true
         window.contentView = host
-        window.setContentSize(NSSize(width: 940, height: 640))
+        window.setContentSize(NSSize(width: 1120, height: 720))
         window.center()
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(nil)
