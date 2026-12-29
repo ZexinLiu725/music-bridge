@@ -38,6 +38,43 @@ enum NativeEngineChecks {
             print("PASS: native_library.cjs helper fallback resolution (root -> bundle -> Application Support)")
         }
 
+        // Regression check: components-6 installs podkit under Application Support/MusicBridge/work/native-tools/podkit-0.6.0/podkit,
+        // NOT under the user's download directory (root). NativeIPodImporter must find podkit in Application Support first.
+        do {
+            let fm = FileManager.default
+            let tempRoot = fm.temporaryDirectory.appendingPathComponent("PodkitResolve-\(UUID())", isDirectory: true)
+            try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tempRoot) }
+
+            let fakeRoot = tempRoot.appendingPathComponent("user-music-root", isDirectory: true)
+            let fakeAppSupport = tempRoot.appendingPathComponent("ApplicationSupport", isDirectory: true)
+            let fakeBundleResDir = tempRoot.appendingPathComponent("App.app/Contents/Resources", isDirectory: true)
+            let fakeBundlePodkit = fakeBundleResDir.appendingPathComponent("podkit")
+            let appSupportPodkit = fakeAppSupport.appendingPathComponent("MusicBridge/work/native-tools/podkit-0.6.0/podkit")
+            let rootPodkit = fakeRoot.appendingPathComponent("work/native-tools/podkit-0.6.0/podkit")
+
+            try fm.createDirectory(at: fakeRoot, withIntermediateDirectories: true)
+            try fm.createDirectory(at: fakeBundleResDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: appSupportPodkit.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createDirectory(at: rootPodkit.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: rootPodkit)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: rootPodkit.path)
+            precondition(NativeIPodImporter.resolveEngineURL(
+                root: fakeRoot, appSupportDirectory: fakeAppSupport, bundleResourceURL: fakeBundleResDir) == rootPodkit)
+
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeBundlePodkit)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBundlePodkit.path)
+            precondition(NativeIPodImporter.resolveEngineURL(
+                root: fakeRoot, appSupportDirectory: fakeAppSupport, bundleResourceURL: fakeBundlePodkit) == fakeBundlePodkit)
+
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: appSupportPodkit)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: appSupportPodkit.path)
+            precondition(NativeIPodImporter.resolveEngineURL(
+                root: fakeRoot, appSupportDirectory: fakeAppSupport, bundleResourceURL: fakeBundlePodkit) == appSupportPodkit)
+            print("PASS: podkit engine resolution (Application Support -> Bundle -> root)")
+        }
+
         let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         guard let engine = NativeIPodImporter(root: repo).engineURL() else {
             print("SKIP: real podkit contract checks (engine not installed)")
@@ -80,8 +117,9 @@ enum NativeEngineChecks {
         let common = ["--config", config.path, "--device", volume.path, "--json", "--no-color", "--no-tips"]
         let initialized = try invoke(engine, common + ["device", "init"])
         precondition(initialized.0 == 0)
+        let ffmpegBinary = try NativeAudioTools.tool("ffmpeg")
         for (file, codec, title) in [("copy.mp3", "libmp3lame", "直接复制"), ("convert.flac", "flac", "需要转码")] {
-            let generated = try invoke(URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg"),
+            let generated = try invoke(ffmpegBinary,
                 ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=44100", "-t", "0.1", "-ac", "2", "-c:a", codec,
                  "-metadata", "title=\(title)", "-metadata", "artist=测试歌手", "-metadata", "album=保留原专辑", source.appendingPathComponent(file).path])
             precondition(generated.0 == 0)
@@ -94,13 +132,13 @@ enum NativeEngineChecks {
         let target = NativeAudioSpec(codec: "alac", bits: 16, rate: 44100, channels: 2)
         _ = try NativeAudioTools.convert(lossless, to: stage.appendingPathComponent("lossless.m4a"), target: target)
         func pcm(_ url: URL) throws -> Data {
-            let result = try invoke(URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg"), ["-v", "error", "-i", url.path, "-map", "0:a:0", "-f", "s16le", "-"])
+            let result = try invoke(ffmpegBinary, ["-nostdin", "-v", "error", "-i", url.path, "-map", "0:a:0", "-f", "s16le", "-"])
             precondition(result.0 == 0); return result.1
         }
         let sourcePCM = try pcm(lossless.url), outputPCM = try pcm(stage.appendingPathComponent("lossless.m4a"))
         precondition(sourcePCM == outputPCM)
         let hires = source.appendingPathComponent("hires.flac")
-        let generated = try invoke(URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg"), ["-v", "error", "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=96000", "-t", "0.1", "-ac", "2", "-c:a", "flac", "-sample_fmt", "s32", hires.path])
+        let generated = try invoke(ffmpegBinary, ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=96000", "-t", "0.1", "-ac", "2", "-c:a", "flac", "-sample_fmt", "s32", hires.path])
         precondition(generated.0 == 0)
         let highAssessment = try NativeAudioPlanner().assess([(hires, source)], device: fixture) { _ in }
         precondition(highAssessment.ready.isEmpty && highAssessment.pending.count == 1)
@@ -108,6 +146,14 @@ enum NativeEngineChecks {
         _ = try NativeAudioTools.convert(high, to: base.appendingPathComponent("converted/high.m4a"), target: high.target!)
         let convertedSpec = try NativeAudioTools.probe(base.appendingPathComponent("converted/high.m4a"))
         precondition(convertedSpec == target)
+        // Verify zero-Homebrew AudioToolbox nativeProbe matches ffprobe on MP3, FLAC, and ALAC (.m4a):
+        let mp3Native = try NativeAudioTools.nativeProbe(source.appendingPathComponent("copy.mp3"))
+        let flacNative = try NativeAudioTools.nativeProbe(source.appendingPathComponent("convert.flac"))
+        let alacNative = try NativeAudioTools.nativeProbe(base.appendingPathComponent("converted/high.m4a"))
+        precondition(mp3Native == NativeAudioSpec(codec: "mp3", bits: nil, rate: 44100, channels: 2))
+        precondition(flacNative.codec == "flac")
+        precondition(alacNative == target)
+        print("PASS: zero-Homebrew AudioToolbox nativeProbe matches MP3 / FLAC / ALAC specifications")
         let db = volume.appendingPathComponent("iPod_Control/iTunes/iTunesDB")
         let initialDatabase = try Data(contentsOf: db)
         let preview = try invoke(engine, NativeIPodImporter.arguments(config: config, device: fixture, dryRun: true))

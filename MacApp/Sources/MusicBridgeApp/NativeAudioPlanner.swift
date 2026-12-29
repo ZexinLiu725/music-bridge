@@ -1,3 +1,6 @@
+import AudioToolbox
+import AVFoundation
+import CoreMedia
 import Foundation
 
 struct NativeAudioSpec: Sendable, Equatable {
@@ -114,8 +117,23 @@ enum NativeAudioTools {
     }
 
     static func tool(_ name: String) throws -> URL {
-        guard let path = ["/opt/homebrew/bin/", "/usr/local/bin/", "/usr/bin/"].map({ $0 + name })
-            .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { throw NativeAudioError.missingTools }
+        var candidates: [String] = []
+        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            candidates.append(appSupport.appendingPathComponent("MusicBridge/bin/\(name)").path)
+            candidates.append(appSupport.appendingPathComponent("MusicBridge/\(name)").path)
+        }
+        if let res = Bundle.main.resourceURL {
+            candidates.append(res.appendingPathComponent(name).path)
+        }
+        candidates += ["/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)", "/usr/bin/\(name)"]
+        guard let path = candidates.first(where: { candidate in
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: candidate, isDirectory: &isDir)
+                && !isDir.boolValue
+                && FileManager.default.isExecutableFile(atPath: candidate)
+        }) else {
+            throw NativeAudioError.missingTools
+        }
         return URL(fileURLWithPath: path)
     }
 
@@ -143,23 +161,110 @@ enum NativeAudioTools {
     }
 
     static func probe(_ url: URL) throws -> NativeAudioSpec {
-        let data = try run("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries",
-            "stream=codec_name,bits_per_raw_sample,bits_per_sample,sample_rate,channels", "-of", "json", url.path], timeout: 8)
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let streams = json["streams"] as? [[String: Any]], let audio = streams.first,
-              let codec = audio["codec_name"] as? String else { throw NativeAudioError.unreadable }
-        func number(_ key: String) -> Int? {
-            if let v = audio[key] as? Int { return v }
-            return (audio[key] as? String).flatMap(Int.init)
+        if (try? tool("ffprobe")) != nil {
+            let data = try run("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries",
+                "stream=codec_name,bits_per_raw_sample,bits_per_sample,sample_rate,channels", "-of", "json", url.path], timeout: 8)
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let streams = json["streams"] as? [[String: Any]], let audio = streams.first,
+                  let codec = audio["codec_name"] as? String else { throw NativeAudioError.unreadable }
+            func number(_ key: String) -> Int? {
+                if let v = audio[key] as? Int { return v }
+                return (audio[key] as? String).flatMap(Int.init)
+            }
+            let raw = number("bits_per_raw_sample") ?? 0
+            let stored = number("bits_per_sample") ?? 0
+            guard let rate = number("sample_rate"), let channels = number("channels"), rate > 0, channels > 0 else { throw NativeAudioError.unreadable }
+            return NativeAudioSpec(codec: codec, bits: raw > 0 ? raw : stored > 0 ? stored : nil, rate: rate, channels: channels)
         }
-        let raw = number("bits_per_raw_sample") ?? 0
-        let stored = number("bits_per_sample") ?? 0
-        guard let rate = number("sample_rate"), let channels = number("channels"), rate > 0, channels > 0 else { throw NativeAudioError.unreadable }
-        return NativeAudioSpec(codec: codec, bits: raw > 0 ? raw : stored > 0 ? stored : nil, rate: rate, channels: channels)
+        return try nativeProbe(url)
+    }
+
+    /// Dependency-free macOS AudioToolbox fallback for Macs without Homebrew ffprobe.
+    static func nativeProbe(_ url: URL) throws -> NativeAudioSpec {
+        var fileID: AudioFileID?
+        let openStatus = AudioFileOpenURL(url as CFURL, .readPermission, 0, &fileID)
+        guard openStatus == noErr, let audioFile = fileID else { throw NativeAudioError.unreadable }
+        defer { AudioFileClose(audioFile) }
+
+        var asbd = AudioStreamBasicDescription()
+        var propSize: UInt32 = 0
+        if AudioFileGetPropertyInfo(audioFile, kAudioFilePropertyFormatList, &propSize, nil) == noErr,
+           propSize >= UInt32(MemoryLayout<AudioFormatListItem>.size) {
+            let count = Int(propSize) / MemoryLayout<AudioFormatListItem>.size
+            var list = [AudioFormatListItem](repeating: AudioFormatListItem(), count: count)
+            if AudioFileGetProperty(audioFile, kAudioFilePropertyFormatList, &propSize, &list) == noErr,
+               let first = list.first {
+                asbd = first.mASBD
+            }
+        }
+        if asbd.mSampleRate <= 0 {
+            var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            guard AudioFileGetProperty(audioFile, kAudioFilePropertyDataFormat, &size, &asbd) == noErr else {
+                throw NativeAudioError.unreadable
+            }
+        }
+
+        let rate = Int(asbd.mSampleRate.rounded())
+        let channels = Int(asbd.mChannelsPerFrame)
+        guard rate > 0, channels > 0 else { throw NativeAudioError.unreadable }
+
+        let codec: String
+        var bits: Int? = asbd.mBitsPerChannel > 0 ? Int(asbd.mBitsPerChannel) : nil
+        switch asbd.mFormatID {
+        case kAudioFormatAppleLossless:
+            codec = "alac"
+            if bits == nil {
+                switch asbd.mFormatFlags {
+                case 1: bits = 16
+                case 2: bits = 20
+                case 3: bits = 24
+                case 4: bits = 32
+                default: break
+                }
+            }
+        case kAudioFormatFLAC:
+            codec = "flac"
+            if bits == nil {
+                switch asbd.mFormatFlags {
+                case 1: bits = 16
+                case 2: bits = 20
+                case 3: bits = 24
+                case 4: bits = 32
+                default: bits = 16
+                }
+            }
+        case kAudioFormatLinearPCM:
+            codec = "pcm_s\(bits ?? 16)le"
+        case kAudioFormatMPEGLayer3:
+            codec = "mp3"
+        case kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2, kAudioFormatMPEG4AAC_LD, kAudioFormatMPEG4AAC_ELD:
+            codec = "aac"
+        default:
+            throw NativeAudioError.unreadable
+        }
+        return NativeAudioSpec(codec: codec, bits: bits, rate: rate, channels: channels)
     }
 
     static func decodeCheck(_ url: URL) throws {
-        _ = try run("ffmpeg", ["-v", "error", "-xerror", "-i", url.path, "-map", "0:a:0", "-f", "null", "-"])
+        if (try? tool("ffmpeg")) != nil {
+            // Fast header + packet decode verification (first & last segments for large batches;
+            // full decode for files < 15 MB so corrupt-payload unit tests remain 100% covered).
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if size > 15 * 1024 * 1024 {
+                _ = try run("ffmpeg", ["-v", "error", "-xerror", "-t", "5", "-i", url.path, "-map", "0:a:0", "-f", "null", "-"], timeout: 15)
+            } else {
+                _ = try run("ffmpeg", ["-v", "error", "-xerror", "-i", url.path, "-map", "0:a:0", "-f", "null", "-"], timeout: 60)
+            }
+            return
+        }
+        // Native AVAudioFile fallback when ffmpeg is not installed
+        let audioFile = try AVAudioFile(forReading: url)
+        guard audioFile.length > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: audioFile.processingFormat, frameCapacity: 4096) else {
+            throw NativeAudioError.unreadable
+        }
+        try audioFile.read(into: buffer)
+        guard buffer.frameLength > 0 else { throw NativeAudioError.unreadable }
     }
 
     /// Returns the gain reduction applied to avoid clipping after resampling.

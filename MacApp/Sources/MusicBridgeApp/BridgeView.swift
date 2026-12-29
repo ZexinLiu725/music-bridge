@@ -79,6 +79,14 @@ struct BridgeView: View {
         .animation(reduceMotion ? nil : MBMotion.snappy, value: model.folderPresentation)
         .onAppear {
             libraryStore.refresh(root: model.root)
+            if let autoURL = ProcessInfo.processInfo.environment["MB_AUTOSTART_URL"], !autoURL.isEmpty, !model.busy {
+                model.source = autoURL
+                page = .queue
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(800))
+                    if !model.busy { model.startOrStop() }
+                }
+            }
             if let initial = ProcessInfo.processInfo.environment["MB_INITIAL_PAGE"] {
                 switch initial {
                 case "queue": page = .queue
@@ -450,6 +458,9 @@ struct BridgeView: View {
             }
 
             heroDownloadCard
+            if model.failed && !model.busy && !model.importing {
+                errorAlertStrip
+            }
             bentoStatusGrid
 
             if model.busy || model.completed > 0 || model.skipped > 0 {
@@ -722,6 +733,44 @@ struct BridgeView: View {
         .buttonStyle(.plain)
     }
 
+    private var errorAlertStrip: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 15))
+                .foregroundStyle(Paint.red)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.taskTitle)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Paint.ink)
+                Text(model.taskDetail)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Paint.secondary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 10)
+            HStack(spacing: 8) {
+                Button("查看日志") {
+                    settingsSection = .logs
+                    model.logsExpanded = true
+                    switchPage(.settings)
+                }
+                .buttonStyle(MBSecondaryButtonStyle(height: 26, horizontalPadding: 10))
+                Button("知道了") {
+                    model.dismissFailure()
+                }
+                .buttonStyle(MBSecondaryButtonStyle(height: 26, horizontalPadding: 10))
+            }
+        }
+        .padding(15)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Paint.red.opacity(0.35), lineWidth: 1)
+        )
+    }
+
     private var liveActivityStrip: some View {
         let tone: MBStatusPill.Tone = model.failed ? .danger : (model.busy ? .active : .success)
         return VStack(alignment: .leading, spacing: 9) {
@@ -865,6 +914,12 @@ struct BridgeView: View {
                 }
                 .buttonStyle(MBSecondaryButtonStyle())
                 .disabled(model.busy || model.importing || model.checkingDevice)
+            }
+
+            if model.importing {
+                liveActivityStrip
+            } else if model.failed {
+                errorAlertStrip
             }
 
             HStack(alignment: .top, spacing: 16) {
@@ -1068,6 +1123,74 @@ struct BridgeView: View {
                                     Text(folderPresentationSummary)
                                         .font(.system(size: 11))
                                         .foregroundStyle(Paint.secondary)
+
+                                    if model.folderPresentation == .coverFlowAlbum && model.selectedFolderURL != nil {
+                                        HStack(alignment: .center, spacing: 14) {
+                                            Button {
+                                                model.chooseCoverFlowCover()
+                                            } label: {
+                                                ZStack {
+                                                    if let img = model.coverFlowPreviewImage {
+                                                        Image(nsImage: img)
+                                                            .resizable()
+                                                            .interpolation(.high)
+                                                            .aspectRatio(contentMode: .fill)
+                                                    } else {
+                                                        SurfacePalette.subSidebar
+                                                        Image(systemName: "opticaldisc")
+                                                            .font(.system(size: 22, weight: .light))
+                                                            .foregroundStyle(Paint.tertiary)
+                                                    }
+                                                }
+                                                .frame(width: 68, height: 68)
+                                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                        .strokeBorder(Color.black.opacity(0.10), lineWidth: 0.75)
+                                                )
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("点击更换 Cover Flow 专辑封面")
+
+                                            VStack(alignment: .leading, spacing: 7) {
+                                                TextField("Cover Flow 专辑名", text: $model.coverFlowAlbumName)
+                                                    .textFieldStyle(.plain)
+                                                    .font(.system(size: 13, weight: .semibold))
+                                                    .padding(.horizontal, 9)
+                                                    .frame(height: 30)
+                                                    .background(Color.white, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                            .strokeBorder(Paint.line, lineWidth: 0.75)
+                                                    )
+                                                    .disabled(model.busy || model.importing)
+
+                                                HStack(spacing: 8) {
+                                                    Button("更换封面…") { model.chooseCoverFlowCover() }
+                                                        .buttonStyle(MBSecondaryButtonStyle(height: 26, horizontalPadding: 10))
+                                                        .disabled(model.busy || model.importing)
+                                                    if model.coverFlowCustomCoverURL != nil {
+                                                        Button("恢复默认") { model.resetCoverFlowCover() }
+                                                            .buttonStyle(MBSecondaryButtonStyle(height: 26, horizontalPadding: 9))
+                                                            .disabled(model.busy || model.importing)
+                                                    }
+                                                    Spacer(minLength: 0)
+                                                    Text(model.coverFlowCustomCoverURL == nil ? "默认封面预览" : "已选自定义封面")
+                                                        .font(.system(size: 10.5))
+                                                        .foregroundStyle(Paint.tertiary)
+                                                }
+                                            }
+                                        }
+                                        .padding(12)
+                                        .background(SurfacePalette.subSidebar, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        .transition(.opacity.combined(with: .offset(y: -4)))
+
+                                        if !model.ffmpegAvailable {
+                                            Text("提示：当前 Mac 未安装 FFmpeg，无法改写单曲副本标签，建议改选「仅建播放列表」或安装 FFmpeg。")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(Paint.amber)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1164,6 +1287,10 @@ struct BridgeView: View {
                 .frame(width: 310)
             }
 
+            if model.importing {
+                EmptyView()
+            }
+
             if let task = model.nativeTask {
                 NativeTaskSummary(model: model, task: task)
                     .cardSurface()
@@ -1255,6 +1382,8 @@ struct BridgeView: View {
 
             if model.busy {
                 liveActivityStrip
+            } else if model.failed {
+                errorAlertStrip
             }
 
             HStack(spacing: 14) {

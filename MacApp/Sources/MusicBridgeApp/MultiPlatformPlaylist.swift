@@ -13,11 +13,26 @@ extension PlaylistSelection {
         guard PlaylistSource.identify(url) == .qq, let input = PlaylistSource.extractURL(url) else {
             throw PlaylistLibraryError.invalidPlaylist
         }
-        let raw = input.absoluteString
-        let id = firstMatch(in: raw, patterns: [
-            "/playlist/(\\d+)", "/playsquare/(\\d+)", "[?&]disstid=(\\d+)", "[?&]id=(\\d+)"
-        ])
-        guard let disstid = id, !disstid.isEmpty else { throw PlaylistLibraryError.invalidPlaylist }
+        let idPatterns = [
+            "/playlist/(\\d+)", "/playsquare/(\\d+)",
+            "[?&]disstid=(\\d+)", "[?&]tid=(\\d+)", "[?&]id=(\\d+)"
+        ]
+        var disstid = firstMatch(in: input.absoluteString, patterns: idPatterns)
+        if disstid == nil {
+            // Short share links like https://c6.y.qq.com/base/fcgi-bin/u?__=...
+            // redirect to the canonical taoge/playlist URL carrying id/disstid/tid.
+            var resolveRequest = URLRequest(url: input)
+            resolveRequest.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            resolveRequest.timeoutInterval = 15
+            let (bodyData, resolveResponse) = try await URLSession.shared.data(for: resolveRequest)
+            if let finalURL = resolveResponse.url?.absoluteString {
+                disstid = firstMatch(in: finalURL, patterns: idPatterns)
+            }
+            if disstid == nil, let html = String(data: bodyData, encoding: .utf8) {
+                disstid = firstMatch(in: html, patterns: idPatterns + ["\"disstid\"\\s*:\\s*\"?(\\d+)\"?"])
+            }
+        }
+        guard let disstid, !disstid.isEmpty else { throw PlaylistLibraryError.invalidPlaylist }
 
         var components = URLComponents(string: "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg")!
         components.queryItems = [

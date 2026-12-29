@@ -60,6 +60,7 @@ final class LocalLibraryStore: ObservableObject {
                 let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
                 guard values?.isRegularFile == true else { continue }
                 let size = Int64(values?.fileSize ?? 0)
+                guard size >= 32 * 1024 else { continue }
                 let modified = values?.contentModificationDate ?? .distantPast
                 let parent = url.deletingLastPathComponent().lastPathComponent
                 let folderName = (parent == dir.lastPathComponent) ? groupLabel : parent

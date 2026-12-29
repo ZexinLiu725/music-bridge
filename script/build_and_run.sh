@@ -16,14 +16,20 @@ APP_BUILD=$((APP_MAJOR * 10 + APP_MINOR))
 # SwiftBuild (the default build system) fails to initialize on this machine
 # with "Unknown error parsing property list" before generating any file, so
 # builds pin the native build system until that toolchain issue is resolved.
-swift build --build-system native --package-path "$BRIDGE_ROOT/MacApp"
-BIN="$(swift build --build-system native --package-path "$BRIDGE_ROOT/MacApp" --show-bin-path)/MusicBridgeApp"
+swift build -c release --build-system native --package-path "$BRIDGE_ROOT/MacApp"
+BIN="$(swift build -c release --build-system native --package-path "$BRIDGE_ROOT/MacApp" --show-bin-path)/MusicBridgeApp"
 # Stop only this checkout's build, leaving the Muse installation untouched.
 while IFS= read -r pid; do
   if [[ -n "$pid" ]]; then kill "$pid"; fi
 done < <(pgrep -f "^$APP/Contents/MacOS/MusicBridgeApp$" || true)
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/MusicBridgeApp"
+while IFS= read -r rpath; do
+  if [[ "$rpath" == /Applications/Xcode.app/* ]]; then
+    /usr/bin/install_name_tool -delete_rpath "$rpath" "$APP/Contents/MacOS/MusicBridgeApp" 2>/dev/null || true
+  fi
+done < <(otool -l "$APP/Contents/MacOS/MusicBridgeApp" | awk '/cmd LC_RPATH/{getline; getline; if ($1 == "path") print $2}')
+strip -S -x "$APP/Contents/MacOS/MusicBridgeApp" || true
 if [[ -d "$BRIDGE_ROOT/MacApp/Resources" ]]; then
   cp -f "$BRIDGE_ROOT/MacApp/Resources/"*.png "$APP/Contents/Resources/" 2>/dev/null || true
 fi

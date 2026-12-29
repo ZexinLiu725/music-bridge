@@ -74,6 +74,11 @@ final class DownloaderRunner: NSObject {
         let process = Process()
         process.executableURL = binaryURL
         process.currentDirectoryURL = directoryURL
+        var env = ProcessInfo.processInfo.environment
+        let extraPaths = [binaryURL.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        let existingPath = env["PATH"] ?? ""
+        env["PATH"] = (extraPaths + [existingPath]).filter { !$0.isEmpty }.joined(separator: ":")
+        process.environment = env
         // Use the exact endpoint that passed the readiness check. This keeps
         // amdl from silently reading a different lite-server from config.yaml.
         // Keep the argument list aligned with the installed amdl build. The
@@ -174,6 +179,11 @@ final class DownloaderRunner: NSObject {
         let launcher = Process()
         launcher.executableURL = URL(fileURLWithPath: "/bin/zsh")
         launcher.arguments = [launcherPath]
+        var env = ProcessInfo.processInfo.environment
+        let existingPath = env["PATH"] ?? ""
+        env["PATH"] = (["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin", existingPath])
+            .filter { !$0.isEmpty }.joined(separator: ":")
+        launcher.environment = env
 
         // One combined pipe is continuously consumed. Leaving either child
         // stream unread can fill its buffer and make wrapper-lite hang while

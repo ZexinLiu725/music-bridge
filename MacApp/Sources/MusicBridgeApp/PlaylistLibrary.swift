@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -460,8 +461,10 @@ struct PlaylistLibrary: Sendable {
             try FileManager.default.copyItem(at: track.item.url, to: destination)
             // The cover belongs to this track only: keep it beside the song
             // under the song's own name instead of a shared cover.jpg.
-            if let artwork = try? run(tool: "ffmpeg", arguments: ["-v", "error", "-i", track.item.url.path,
-                "-map", "0:v:0", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"]),
+            let artwork: Data? = (try? run(tool: "ffmpeg", arguments: ["-v", "error", "-i", track.item.url.path,
+                "-map", "0:v:0", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"]))
+                ?? nativeArtwork(track.item.url)
+            if let artwork,
                let source = CGImageSourceCreateWithData(artwork as CFData, nil),
                let image = CGImageSourceCreateThumbnailAtIndex(source, 0,
                    [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: coverMaxPixel,
@@ -485,18 +488,71 @@ struct PlaylistLibrary: Sendable {
     }
 
     private func metadata(_ url: URL) throws -> [String: String] {
-        let data = try run(tool: "ffprobe", arguments: ["-v", "error", "-show_entries", "format_tags", "-of", "json", url.path])
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let format = object["format"] as? [String: Any] else { throw PlaylistLibraryError.conversionFailed }
-        return format["tags"] as? [String: String] ?? [:]
+        if (try? NativeAudioTools.tool("ffprobe")) != nil {
+            let data = try run(tool: "ffprobe", arguments: ["-v", "error", "-show_entries", "format_tags", "-of", "json", url.path])
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let format = object["format"] as? [String: Any] else { throw PlaylistLibraryError.conversionFailed }
+            return format["tags"] as? [String: String] ?? [:]
+        }
+        return nativeMetadata(url)
+    }
+
+    private func nativeMetadata(_ url: URL) -> [String: String] {
+        let asset = AVURLAsset(url: url)
+        let semaphore = DispatchSemaphore(value: 0)
+        final class TagBox: @unchecked Sendable { var tags: [String: String] = [:] }
+        let box = TagBox()
+        Task.detached(priority: .utility) {
+            if let items = try? await asset.load(.metadata) {
+                for item in items {
+                    guard let value = try? await item.load(.stringValue), !value.isEmpty else { continue }
+                    if let common = item.commonKey {
+                        switch common {
+                        case .commonKeyTitle: box.tags["title"] = box.tags["title"] ?? value
+                        case .commonKeyArtist: box.tags["artist"] = box.tags["artist"] ?? value
+                        case .commonKeyAlbumName: box.tags["album"] = box.tags["album"] ?? value
+                        default: break
+                        }
+                    }
+                    if let key = item.key as? String {
+                        let lower = key.lowercased()
+                        if lower == "aart" || lower == "tpe2" || lower == "album_artist" || lower == "albumartist" {
+                            box.tags["album_artist"] = box.tags["album_artist"] ?? value
+                        }
+                    }
+                }
+            }
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 5.0)
+        return box.tags
+    }
+
+    private func nativeArtwork(_ url: URL) -> Data? {
+        let asset = AVURLAsset(url: url)
+        let semaphore = DispatchSemaphore(value: 0)
+        final class ArtBox: @unchecked Sendable { var data: Data? }
+        let box = ArtBox()
+        Task.detached(priority: .utility) {
+            if let common = try? await asset.load(.commonMetadata) {
+                for item in common where item.commonKey == .commonKeyArtwork {
+                    if let data = try? await item.load(.dataValue), !data.isEmpty {
+                        box.data = data
+                        break
+                    }
+                }
+            }
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 5.0)
+        return box.data
     }
 
     @discardableResult
     private func run(tool: String, arguments: [String]) throws -> Data {
-        guard let binary = ["/opt/homebrew/bin/", "/usr/local/bin/", "/usr/bin/"].map({ $0 + tool })
-            .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { throw PlaylistLibraryError.missingTools }
+        guard let binary = try? NativeAudioTools.tool(tool) else { throw PlaylistLibraryError.missingTools }
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: binary)
+        process.executableURL = binary
         process.arguments = tool == "ffmpeg" ? ["-nostdin"] + arguments : arguments
         process.standardInput = FileHandle.nullDevice
         let pipe = Pipe(); process.standardOutput = pipe; process.standardError = FileHandle.nullDevice

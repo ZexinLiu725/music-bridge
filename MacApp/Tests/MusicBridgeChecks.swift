@@ -95,6 +95,20 @@ struct BridgeChecks {
         precondition(PlaylistSource.identify(myPlaylist) == .apple)
         precondition(DownloadLoopGuard.storefront(from: myPlaylist) == "my")
         precondition(DownloadLoopGuard.configStorefront(from: "storefront: \"cn\"\n") == "cn")
+        // QQ Music link recognition across web, mobile taoge, ryqq_v2, and c6 short share URLs:
+        precondition(PlaylistSource.identify("https://y.qq.com/n/ryqq/playlist/1234567890") == .qq)
+        precondition(PlaylistSource.identify("https://y.qq.com/n/ryqq_v2/playlist/1234567890") == .qq)
+        precondition(PlaylistSource.identify("https://i.y.qq.com/n2/m/share/details/taoge.html?id=1234567890") == .qq)
+        precondition(PlaylistSource.identify("https://y.qq.com/w/taoge.html?tid=1234567890") == .qq)
+        precondition(PlaylistSource.identify("https://c6.y.qq.com/base/fcgi-bin/u?__=AbCdEf123") == .qq)
+        precondition(PlaylistSource.identify("分享歌单《深夜》https://c6.y.qq.com/base/fcgi-bin/u?__=AbCdEf123 (@QQ音乐)") == .qq)
+        // Corrupt/empty-shell m4a guard (754-byte fMP4 init-only file must be rejected):
+        do {
+            let badFile = FileManager.default.temporaryDirectory.appendingPathComponent("shell-\(UUID()).m4a")
+            try Data(repeating: 0, count: 754).write(to: badFile)
+            defer { try? FileManager.default.removeItem(at: badFile) }
+            precondition(!BridgeModel.isValidAudioFile(badFile))
+        }
         let wrapper = URL(string: "http://127.0.0.1:12340")!
         let urls = ["https://music.apple.com/cn/playlist/example/pl.abc"]
         let defaultArguments = DownloaderRunner.arguments(urls: urls, wrapperURL: wrapper, quality: model.quality)
@@ -487,8 +501,11 @@ struct BridgeChecks {
         precondition(probes.count == 2)
         probes[0](.success(()))
         probes[1](.success(()))
-        try await Task.sleep(for: .milliseconds(400))
+        try await Task.sleep(for: .milliseconds(250))
+        for _ in 0..<40 where !output.contains("second-output-without-newline") {
+            try await Task.sleep(for: .milliseconds(50))
+        }
         precondition(!manager.fileExists(atPath: base.appendingPathComponent("first-marker").path))
-        precondition(output.contains("second-output-without-newline"))
+        precondition(output.contains("second-output-without-newline"), "Unexpected runner output: \(output)")
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import CryptoKit
 import SwiftUI
 
@@ -26,9 +27,9 @@ enum PlaylistSource: Equatable {
             guard let range = Range(match.range, in: trimmed) else { continue }
             let raw = String(trimmed[range]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;!?)》"))
             if let url = lenientURL(from: raw), let host = url.host?.lowercased(),
-               ["music.163.com", "163cn.tv", "music.apple.com", "itunes.apple.com",
-                "y.qq.com", "i.y.qq.com", "i2.y.qq.com",
-                "www.kugou.com", "m.kugou.com", "kugou.com"].contains(host),
+               (["music.163.com", "163cn.tv", "music.apple.com", "itunes.apple.com",
+                 "www.kugou.com", "m.kugou.com", "kugou.com"].contains(host)
+                || host == "y.qq.com" || host.hasSuffix(".y.qq.com")),
                url.user == nil, url.password == nil {
                 if host == "itunes.apple.com",
                    var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
@@ -51,8 +52,17 @@ enum PlaylistSource: Equatable {
         if host == "music.apple.com", isAppleAlbumURL(url) { return .apple }
         if host == "music.163.com", ["playlist", "album", "song"].contains(where: { url.path.contains($0) || (url.fragment ?? "").contains($0) }) { return .netease }
         if host == "163cn.tv" { return .netease }
-        if ["y.qq.com", "i.y.qq.com", "i2.y.qq.com"].contains(host),
-           url.path.contains("playlist") || url.path.contains("playsquare") { return .qq }
+        if host == "y.qq.com" || host.hasSuffix(".y.qq.com") {
+            let lowerPath = url.path.lowercased()
+            if lowerPath.contains("playlist") || lowerPath.contains("playsquare")
+                || lowerPath.contains("taoge") || lowerPath.contains("fcgi-bin/u") {
+                return .qq
+            }
+            if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+               items.contains(where: { ["disstid", "tid", "id"].contains($0.name.lowercased()) && !($0.value ?? "").isEmpty }) {
+                return .qq
+            }
+        }
         if host.hasSuffix("kugou.com"), url.path.contains("/special/") { return .kugou }
         return nil
     }
@@ -192,6 +202,9 @@ final class BridgeModel: ObservableObject {
     @Published private(set) var selectedFolderTrackCount = 0
     @Published private(set) var selectedFolderBytes: Int64 = 0
     @Published var folderPresentation: FolderImportPresentation = .coverFlowAlbum
+    @Published var coverFlowAlbumName = ""
+    @Published private(set) var coverFlowCustomCoverURL: URL?
+    @Published private(set) var coverFlowPreviewImage: NSImage?
     @Published var nativePresentation: NativeImportPresentation?
     @Published var rockboxPreview: RockboxImportPreview?
     @Published var compatibilityDetails = false
@@ -271,6 +284,11 @@ final class BridgeModel: ObservableObject {
     /// Support is always the user's own writable directory.
     let componentsRoot: URL
     var wrapperDir: URL { componentsRoot.appendingPathComponent("work/wrapper-lite-macos", isDirectory: true) }
+    var nativeHelperBundled: Bool { NativeLibraryService.resolveHelperURL(root: root) != nil }
+    var podkitAvailable: Bool { NativeIPodImporter(root: root).engineURL() != nil }
+    var ffmpegAvailable: Bool {
+        (try? NativeAudioTools.tool("ffmpeg")) != nil
+    }
     private let runner = DownloaderRunner()
     private let importer = IPodImporter()
     private var workflow: Task<Void, Never>?
@@ -1078,6 +1096,35 @@ final class BridgeModel: ObservableObject {
         try fm.copyItem(at: packedDylib, to: targetDylib)
         let workDir = componentsRoot.appendingPathComponent("work", isDirectory: true)
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        // Install podkit 0.6.0 if included in the component pack (components-6+),
+        // so fresh GitHub users get native iPod database support automatically.
+        let podkitCandidates = [
+            extracted.appendingPathComponent("work/native-tools/podkit-0.6.0/podkit"),
+            extracted.appendingPathComponent("native-tools/podkit-0.6.0/podkit"),
+            extracted.appendingPathComponent("podkit-0.6.0/podkit"),
+            extracted.appendingPathComponent("podkit")
+        ]
+        let foundPodkit: URL? = podkitCandidates.first(where: { fm.fileExists(atPath: $0.path) }) ?? {
+            guard let walker = fm.enumerator(at: extracted, includingPropertiesForKeys: [.isRegularFileKey]) else { return nil }
+            while let item = walker.nextObject() as? URL {
+                if item.lastPathComponent == "podkit" { return item }
+            }
+            return nil
+        }()
+        if let packedPodkit = foundPodkit {
+            let targetPodkitDir = workDir.appendingPathComponent("native-tools/podkit-0.6.0", isDirectory: true)
+            try fm.createDirectory(at: targetPodkitDir, withIntermediateDirectories: true)
+            let targetPodkit = targetPodkitDir.appendingPathComponent("podkit")
+            if fm.fileExists(atPath: targetPodkit.path) { try fm.removeItem(at: targetPodkit) }
+            try fm.copyItem(at: packedPodkit, to: targetPodkit)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: targetPodkit.path)
+            let siblingNode = packedPodkit.deletingLastPathComponent().appendingPathComponent("musicbridge-libgpod.node")
+            if fm.fileExists(atPath: siblingNode.path) {
+                let targetNode = targetPodkitDir.appendingPathComponent("musicbridge-libgpod.node")
+                if fm.fileExists(atPath: targetNode.path) { try fm.removeItem(at: targetNode) }
+                try? fm.copyItem(at: siblingNode, to: targetNode)
+            }
+        }
         let targetWrapper = workDir.appendingPathComponent("wrapper-lite-macos", isDirectory: true)
         let savedData = staging.appendingPathComponent("saved-data", isDirectory: true)
         try fm.createDirectory(at: savedData, withIntermediateDirectories: true)
@@ -1521,9 +1568,33 @@ proxy: ""
         let isBatchAppleList = pendingPlaylist == nil
         workflow = Task {
             let scan = Task.detached(priority: .utility) { service.changedAudioFiles(in: directory, comparedTo: baseline) }
-            let changed = await withTaskCancellationHandler(operation: { await scan.value }, onCancel: { scan.cancel() })
+            let rawChanged = await withTaskCancellationHandler(operation: { await scan.value }, onCancel: { scan.cancel() })
             guard !Task.isCancelled, session == generation, !shutDown else { return }
             if let downloadIssue { fail("下载未确认完成", downloadIssue); return }
+            // Reject zero-duration / empty-header shell files (e.g. 754-byte fMP4 init-only m4a)
+            // left behind when amdl fails mid-decryption; move them to Trash immediately.
+            let checked = await Task.detached(priority: .utility) {
+                var valid = rawChanged
+                valid.removeAll(keepingCapacity: true)
+                var corrupt: [URL] = []
+                for item in rawChanged {
+                    if Self.isValidAudioFile(item.url) {
+                        valid.append(item)
+                    } else {
+                        corrupt.append(item.url)
+                    }
+                }
+                return (valid, corrupt)
+            }.value
+            guard !Task.isCancelled, session == generation, !shutDown else { return }
+            let changed = checked.0
+            let corruptFiles = checked.1
+            if !corruptFiles.isEmpty {
+                for bad in corruptFiles {
+                    try? FileManager.default.trashItem(at: bad, resultingItemURL: nil)
+                }
+                log("已拦截并清理 \(corruptFiles.count) 个 0 秒/空壳损坏文件（已移至废纸篓）：\(corruptFiles.map(\.lastPathComponent).joined(separator: "、"))")
+            }
             guard var job = downloadJob, let idx = jobCurrentIndex, job.entries.indices.contains(idx) else { wrapUpDownload(); return }
             var retryDelay: Int?
             if loopFailure {
@@ -2117,6 +2188,8 @@ proxy: ""
         panel.allowsMultipleSelection = false
         panel.prompt = "选择文件夹"
         panel.message = "选择包含音乐文件的本地文件夹，导入时会保留原有曲库并自动去重"
+        let downloadsDir = root.appendingPathComponent("AM-DL downloads", isDirectory: true)
+        panel.directoryURL = FileManager.default.fileExists(atPath: downloadsDir.path) ? downloadsDir : root
         guard panel.runModal() == .OK, let folder = panel.url else { return }
         selectImportFolder(folder)
     }
@@ -2125,6 +2198,9 @@ proxy: ""
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return }
         selectedFolderURL = url
+        coverFlowAlbumName = url.lastPathComponent
+        coverFlowCustomCoverURL = nil
+        coverFlowPreviewImage = nil
         selectedFolderTrackCount = 0
         selectedFolderBytes = 0
         let targetURL = url
@@ -2134,25 +2210,92 @@ proxy: ""
                 let size = (try? item.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                 return sum + Int64(size)
             }
+            let previewData = Self.extractDefaultCoverData(in: targetURL, tracks: scanned)
             await MainActor.run { [weak self] in
                 guard let self, self.selectedFolderURL == targetURL else { return }
                 self.selectedFolderTrackCount = scanned.count
                 self.selectedFolderBytes = totalBytes
+                if self.coverFlowCustomCoverURL == nil, let data = previewData {
+                    self.coverFlowPreviewImage = NSImage(data: data)
+                }
+            }
+        }
+    }
+
+    func chooseCoverFlowCover() {
+        guard !busy, !importing else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.jpeg, .png, .heic, .tiff, .webP]
+        panel.prompt = "选用封面"
+        panel.message = "选择作为 Cover Flow 专辑封面的图片（不会修改电脑原音频文件）"
+        guard panel.runModal() == .OK, let imageURL = panel.url else { return }
+        coverFlowCustomCoverURL = imageURL
+        coverFlowPreviewImage = NSImage(contentsOf: imageURL)
+    }
+
+    func resetCoverFlowCover() {
+        coverFlowCustomCoverURL = nil
+        coverFlowPreviewImage = nil
+        guard let targetURL = selectedFolderURL else { return }
+        Task.detached(priority: .utility) {
+            let scanned = Self.scanAudioFiles(in: targetURL)
+            let previewData = Self.extractDefaultCoverData(in: targetURL, tracks: scanned)
+            await MainActor.run { [weak self] in
+                guard let self, self.selectedFolderURL == targetURL, self.coverFlowCustomCoverURL == nil else { return }
+                self.coverFlowPreviewImage = previewData.flatMap(NSImage.init(data:))
             }
         }
     }
 
     func clearImportFolder() {
         selectedFolderURL = nil
+        coverFlowAlbumName = ""
+        coverFlowCustomCoverURL = nil
+        coverFlowPreviewImage = nil
         selectedFolderTrackCount = 0
         selectedFolderBytes = 0
+    }
+
+    /// Rejects empty / init-only fMP4 shell files (e.g. 754-byte 0-second m4a)
+    /// while staying fast and dependency-free via AVURLAsset.
+    nonisolated static func isValidAudioFile(_ url: URL) -> Bool {
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard size >= 32 * 1024 else { return false }
+        let asset = AVURLAsset(url: url)
+        let seconds = CMTimeGetSeconds(asset.duration)
+        if seconds.isFinite && seconds > 0.5 { return true }
+        // FLAC on some macOS builds may report indefinite duration in AVURLAsset;
+        // accept non-tiny FLAC files >= 128 KB as valid.
+        if url.pathExtension.lowercased() == "flac" && size >= 128 * 1024 { return true }
+        return false
+    }
+
+    nonisolated private static func extractDefaultCoverData(in folder: URL, tracks: [URL]) -> Data? {
+        let fm = FileManager.default
+        let coverCandidates = ["cover.jpg", "cover.jpeg", "cover.png", "folder.jpg", "folder.png"]
+        if let fileCover = coverCandidates
+            .map({ folder.appendingPathComponent($0) })
+            .first(where: { fm.fileExists(atPath: $0.path) }),
+           let data = try? Data(contentsOf: fileCover) {
+            return data
+        }
+        if let firstTrack = tracks.first {
+            let asset = AVURLAsset(url: firstTrack)
+            for item in asset.commonMetadata where item.commonKey == .commonKeyArtwork {
+                if let data = item.dataValue, !data.isEmpty { return data }
+            }
+        }
+        return nil
     }
 
     nonisolated private static func scanAudioFiles(in folder: URL) -> [URL] {
         let exts: Set<String> = ["m4a", "flac", "mp3", "alac", "aac", "wav", "aiff", "aif"]
         guard let enumerator = FileManager.default.enumerator(
             at: folder,
-            includingPropertiesForKeys: [.isRegularFileKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return [] }
         var result: [URL] = []
@@ -2160,9 +2303,9 @@ proxy: ""
             let name = url.lastPathComponent
             if name.hasPrefix("._") { continue }
             guard exts.contains(url.pathExtension.lowercased()) else { continue }
-            if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
-                result.append(url)
-            }
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values?.isRegularFile == true, (values?.fileSize ?? 0) >= 32 * 1024 else { continue }
+            result.append(url)
         }
         return result.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
@@ -2171,7 +2314,9 @@ proxy: ""
         urls: [URL],
         folder: URL,
         albumName: String,
-        workRoot: URL
+        customCoverURL: URL?,
+        workRoot: URL,
+        progress: (@Sendable (Int, Int, String) -> Void)? = nil
     ) throws -> [(url: URL, root: URL)] {
         let fm = FileManager.default
         let safeFolder = albumName.components(separatedBy: CharacterSet(charactersIn: "/\\:")).joined(separator: "_")
@@ -2180,27 +2325,28 @@ proxy: ""
         let albumDir = stageRoot.appendingPathComponent(safeFolder, isDirectory: true)
         try fm.createDirectory(at: albumDir, withIntermediateDirectories: true)
 
-        // Pick a unified Cover Flow artwork if the folder includes cover.jpg / cover.png
+        // Cover priority: user custom cover -> folder cover.jpg/png -> keep each track's artwork
         let coverCandidates = ["cover.jpg", "cover.jpeg", "cover.png", "folder.jpg", "folder.png"]
-        let sharedCover = coverCandidates
-            .map { folder.appendingPathComponent($0) }
-            .first { fm.fileExists(atPath: $0.path) }
+        let sharedCover: URL? = customCoverURL.flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+            ?? coverCandidates.map { folder.appendingPathComponent($0) }.first { fm.fileExists(atPath: $0.path) }
         if let sharedCover {
-            try? fm.copyItem(at: sharedCover, to: albumDir.appendingPathComponent("cover.\(sharedCover.pathExtension.lowercased())"))
+            let ext = sharedCover.pathExtension.isEmpty ? "jpg" : sharedCover.pathExtension.lowercased()
+            try? fm.copyItem(at: sharedCover, to: albumDir.appendingPathComponent("cover.\(ext)"))
         }
 
-        let ffmpegPath = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
-            .first { fm.isExecutableFile(atPath: $0) }
+        let ffmpegPath = (try? NativeAudioTools.tool("ffmpeg"))?.path
 
         var staged: [(url: URL, root: URL)] = []
         for (idx, sourceURL) in urls.enumerated() {
+            try Task.checkCancellation()
+            progress?(idx + 1, urls.count, sourceURL.deletingPathExtension().lastPathComponent)
             let ext = sourceURL.pathExtension
             let dest = albumDir.appendingPathComponent(sourceURL.lastPathComponent)
             if let ffmpegPath, ["m4a", "flac", "mp3", "aac", "alac", "aiff", "aif"].contains(ext.lowercased()) {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: ffmpegPath)
                 var args = [
-                    "-v", "error", "-y",
+                    "-nostdin", "-v", "error", "-y",
                     "-i", sourceURL.path
                 ]
                 if let sharedCover {
@@ -2216,6 +2362,8 @@ proxy: ""
                 ]
                 proc.arguments = args
                 proc.standardInput = FileHandle.nullDevice
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
                 try proc.run()
                 proc.waitUntilExit()
                 if proc.terminationStatus == 0 && fm.fileExists(atPath: dest.path) {
@@ -2255,7 +2403,9 @@ proxy: ""
             fail("导入方式不可用", "设备未检测到所选音乐库，请切换导入方式。")
             return
         }
-        let folderName = folder.lastPathComponent
+        let rawAlbumName = coverFlowAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folderName = rawAlbumName.isEmpty ? folder.lastPathComponent : rawAlbumName
+        let customCover = coverFlowCustomCoverURL
         let presentation = folderPresentation
         let directory = root
         let session = generation
@@ -2276,7 +2426,19 @@ proxy: ""
                         }
                         let filePairs: [(url: URL, root: URL)]
                         if presentation == .coverFlowAlbum {
-                            filePairs = try Self.stageCoverFlowAlbumCopies(urls: urls, folder: folder, albumName: folderName, workRoot: directory)
+                            filePairs = try Self.stageCoverFlowAlbumCopies(
+                                urls: urls,
+                                folder: folder,
+                                albumName: folderName,
+                                customCoverURL: customCover,
+                                workRoot: directory
+                            ) { current, total, trackName in
+                                DispatchQueue.main.async { [self] in
+                                    guard self.generation == session, self.importing, !self.shutDown else { return }
+                                    self.percent = Double(current) / Double(max(1, total)) * 45.0
+                                    self.taskDetail = "准备 Cover Flow 专辑副本 · \(current) / \(total)：\(trackName)"
+                                }
+                            }
                         } else {
                             let parentRoot = folder.deletingLastPathComponent()
                             filePairs = urls.map { (url: $0, root: parentRoot) }
@@ -2297,6 +2459,14 @@ proxy: ""
                             DispatchQueue.main.async { [self] in
                                 guard self.generation == session, self.importing, !self.shutDown else { return }
                                 self.taskDetail = detail
+                                if let r = detail.range(of: "(\\d+)\\s*/\\s*(\\d+)", options: .regularExpression) {
+                                    let nums = detail[r].split(separator: "/").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                                    if nums.count == 2, nums[1] > 0 {
+                                        let base = presentation == .coverFlowAlbum ? 45.0 : 5.0
+                                        let span = presentation == .coverFlowAlbum ? 48.0 : 88.0
+                                        self.percent = max(self.percent, base + Double(nums[0]) / Double(nums[1]) * span)
+                                    }
+                                }
                             }
                         }
                     }.value
@@ -2341,7 +2511,19 @@ proxy: ""
                     }
                     let pairs: [(url: URL, root: URL)]
                     if presentation == .coverFlowAlbum {
-                        pairs = try Self.stageCoverFlowAlbumCopies(urls: urls, folder: folder, albumName: folderName, workRoot: directory)
+                        pairs = try Self.stageCoverFlowAlbumCopies(
+                            urls: urls,
+                            folder: folder,
+                            albumName: folderName,
+                            customCoverURL: customCover,
+                            workRoot: directory
+                        ) { current, total, trackName in
+                            DispatchQueue.main.async { [self] in
+                                guard self.generation == session, self.importing, !self.shutDown else { return }
+                                self.percent = Double(current) / Double(max(1, total)) * 80.0
+                                self.taskDetail = "准备 Cover Flow 专辑副本 · \(current) / \(total)：\(trackName)"
+                            }
+                        }
                     } else {
                         let parentRoot = folder.deletingLastPathComponent()
                         pairs = urls.map { (url: $0, root: parentRoot) }
@@ -2787,6 +2969,10 @@ proxy: ""
                 fail("媒体库重置未完成", error.localizedDescription)
             }
         }
+    }
+
+    func dismissFailure() {
+        failed = false
     }
 
     func fail(_ title: String, _ detail: String) {

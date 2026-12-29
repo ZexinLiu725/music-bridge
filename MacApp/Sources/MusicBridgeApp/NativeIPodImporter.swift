@@ -54,10 +54,34 @@ struct NativeIPodImporter: Sendable {
     // No configuration or environment variable can enable this override.
     var mountValidator: (@Sendable (IPodDevice) throws -> Void)? = nil
 
+    private static func isExecutableRegularFile(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { return false }
+        return FileManager.default.isExecutableFile(atPath: path)
+    }
+
+    static func resolveEngineURL(
+        root: URL,
+        appSupportDirectory: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+        bundleResourceURL: URL? = Bundle.main.url(forResource: "podkit", withExtension: nil)
+    ) -> URL? {
+        var candidates: [String] = []
+        if let appSupportDirectory {
+            candidates.append(appSupportDirectory.appendingPathComponent("MusicBridge/work/native-tools/podkit-0.6.0/podkit").path)
+            candidates.append(appSupportDirectory.appendingPathComponent("MusicBridge/bin/podkit").path)
+        }
+        if let bundleResourceURL {
+            candidates.append(bundleResourceURL.path)
+            candidates.append(bundleResourceURL.appendingPathComponent("podkit").path)
+        }
+        candidates.append(root.appendingPathComponent("work/native-tools/podkit-0.6.0/podkit").path)
+        candidates.append("/opt/homebrew/bin/podkit")
+        candidates.append("/usr/local/bin/podkit")
+        return candidates.first(where: { isExecutableRegularFile($0) }).map { URL(fileURLWithPath: $0) }
+    }
+
     func engineURL() -> URL? {
-        let paths = [root.appendingPathComponent("work/native-tools/podkit-0.6.0/podkit").path,
-                     "/opt/homebrew/bin/podkit", "/usr/local/bin/podkit"]
-        return paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
+        Self.resolveEngineURL(root: root)
     }
 
     func verifiedEngineURL() throws -> URL {
@@ -74,7 +98,8 @@ struct NativeIPodImporter: Sendable {
         // JSON basic-string escaping is also valid for these TOML paths.
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
-        let quoted = String(data: try! encoder.encode(source.path), encoding: .utf8)!
+        let quoted = (try? encoder.encode(source.path)).flatMap { String(data: $0, encoding: .utf8) }
+            ?? "\"\(source.path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\""
         return """
         version = 1
         quality = "max"

@@ -491,6 +491,28 @@ struct SettingsPage: View {
                 }
             }
             .cardSurface()
+
+            MBSectionHeading(icon: "stethoscope", title: "引擎环境自检")
+                .padding(.top, 6)
+
+            VStack(spacing: 0) {
+                MBFormRow(title: "下载引擎（amdl + wrapper）", subtitle: "由组件包自动配置") {
+                    MBStatusPill(text: model.componentsMissing ? "缺失" : "就绪", tone: model.componentsMissing ? .danger : .success)
+                }
+                MBHairline()
+                MBFormRow(title: "原生曲库脚本（native_library.cjs）", subtitle: "随应用内置分发") {
+                    MBStatusPill(text: model.nativeHelperBundled ? "就绪" : "缺失", tone: model.nativeHelperBundled ? .success : .danger)
+                }
+                MBHairline()
+                MBFormRow(title: "原生写入引擎（podkit）", subtitle: "仅原生 iPod 曲库导入需要，Rockbox 不受影响") {
+                    MBStatusPill(text: model.podkitAvailable ? "已安装" : "未安装", tone: model.podkitAvailable ? .success : .neutral)
+                }
+                MBHairline()
+                MBFormRow(title: "音频处理工具（ffmpeg）", subtitle: "用于封面压图、超规格转换与 Cover Flow 专辑聚合") {
+                    MBStatusPill(text: model.ffmpegAvailable ? "已安装" : "未安装", tone: model.ffmpegAvailable ? .success : .neutral)
+                }
+            }
+            .cardSurface()
         }
     }
 

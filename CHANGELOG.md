@@ -1,5 +1,19 @@
 # 更新日志 / Changelog
 
+## [9.1] — 2026-12-29
+
+### 修复 / Fixed
+- 真机原生导入「点导入后进度条自己消失」：podkit 引擎查找补上组件包实际安装位置（Application Support），组件备齐时自动把 podkit 与 libgpod 绑定装到该位置；导入失败时界面常驻错误横幅，不再静默消失；Cover Flow 聚合与规格校验补齐逐首进度。
+  Native import silently vanishing on a real iPod: the podkit engine lookup now covers where the component pack actually installs it (Application Support), component setup installs podkit and its libgpod binding there, failures show a persistent error banner instead of disappearing, and Cover Flow staging / spec validation report per-track progress.
+- 无 Homebrew 的新 Mac 也能原生导入：音频规格探测与解码校验新增系统原生 AudioToolbox / AVFoundation 回退，不再硬依赖 ffprobe / ffmpeg（仅超规格降采样、FLAC 转 ALAC、Cover Flow 标签重写仍需可选安装 FFmpeg，界面会提示）。
+  Native import now works on a fresh Mac without Homebrew: audio probing and decode validation fall back to system AudioToolbox / AVFoundation instead of hard-requiring ffprobe / ffmpeg (only hi-res downsampling, FLAC-to-ALAC, and Cover Flow tag rewriting still need optional FFmpeg, with an in-app note).
+- 从 Finder / Dock 双击启动时 PATH 缺失导致下载子进程找不到 ffmpeg：启动下载服务与 wrapper 时显式注入完整 PATH。
+  Finder/Dock launches inherit a minimal PATH that hid ffmpeg from the downloader; the app now injects a full PATH when starting the download service and wrapper.
+- 下载中断遗留的零秒空壳 .m4a 不再混入曲库与导入队列：结单与扫描统一校验音频有效性，空壳移入废纸篓并计为失败。
+  Zero-second shell .m4a files left by interrupted downloads no longer enter the library or import queue; they are validated out, moved to Trash, and counted as failures.
+- 正式版构建：构建脚本改 release 优化构建并 strip，自动剥离 Xcode 工具链 rpath；二进制从约 12 MB 降到约 2.5 MB，不再携带编译机路径。
+  Release build: the build script now compiles with optimizations, strips symbols, and removes Xcode toolchain rpaths; the binary drops from ~12 MB to ~2.5 MB with no build-machine paths left inside.
+
 ## [9.0] — 2026-12-28
 
 ### 新增 / Added

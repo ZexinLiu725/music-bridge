@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 
 struct FileSignature: Sendable, Equatable {
     let size: UInt64
@@ -149,7 +150,7 @@ struct IPodImporter: Sendable {
                     bytes = bytes.addingReportingOverflow(stamp!.size).overflow ? UInt64.max : bytes + stamp!.size
                     reason = "原样复制；设备播放尚未验证"
                 }
-            } else { reason = "无法识别音频规格或缺少 ffprobe" }
+            } else { reason = "无法识别或读取音频规格" }
             items.append(.init(url: item.url, root: item.root, signature: stamp, spec: spec, status: reason, canCopy: ready, destinationSize: existing))
         }
         return .init(device: device, playlistName: playlistName, playlistID: playlistID, missing: missing, items: items, bytesNeeded: bytes)
@@ -784,7 +785,7 @@ struct IPodImporter: Sendable {
 
     private func inspect(_ url: URL) -> MediaCheckResult {
         guard let ffprobe = findFFProbe() else {
-            return MediaCheckResult(playable: false, bitrate: nil, hasEmbeddedCover: false, codec: nil)
+            return inspectNatively(url)
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: ffprobe)
@@ -827,13 +828,57 @@ struct IPodImporter: Sendable {
         }
     }
 
+    private func inspectNatively(_ url: URL) -> MediaCheckResult {
+        let spec = try? NativeAudioTools.probe(url)
+        let asset = AVURLAsset(url: url)
+        let semaphore = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable {
+            var duration: Double?
+            var hasCover = false
+            var audioPlayable = false
+        }
+        let box = Box()
+        Task.detached(priority: .utility) {
+            if let dur = try? await asset.load(.duration), dur.isNumeric, dur.seconds > 0 {
+                box.duration = dur.seconds
+            }
+            if let tracks = try? await asset.loadTracks(withMediaType: .audio), !tracks.isEmpty {
+                box.audioPlayable = true
+            }
+            if let meta = try? await asset.load(.commonMetadata) {
+                box.hasCover = meta.contains(where: { $0.commonKey == .commonKeyArtwork })
+            }
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 5.0)
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let bitrate: Int? = {
+            guard let seconds = box.duration, seconds > 0.5, size > 0 else { return nil }
+            return Int((Double(size) * 8.0) / seconds)
+        }()
+        let ext = url.pathExtension.lowercased()
+        let container: String? = {
+            switch ext {
+            case "m4a", "mp4": return "mov,mp4,m4a,3gp,3g2,mj2"
+            case "mp3": return "mp3"
+            case "flac": return "flac"
+            case "wav": return "wav"
+            default: return ext.isEmpty ? nil : ext
+            }
+        }()
+        return MediaCheckResult(
+            playable: spec != nil || box.audioPlayable,
+            bitrate: bitrate,
+            hasEmbeddedCover: box.hasCover,
+            codec: spec?.codec,
+            container: container,
+            durationSeconds: box.duration,
+            sampleRate: spec?.rate
+        )
+    }
+
     private func findFFProbe() -> String? {
-        let candidates = [
-            "/opt/homebrew/bin/ffprobe",
-            "/usr/local/bin/ffprobe",
-            "/usr/bin/ffprobe"
-        ]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        (try? NativeAudioTools.tool("ffprobe"))?.path
     }
 
     private func enumerateAudioFiles(in root: URL) -> [URL] {
