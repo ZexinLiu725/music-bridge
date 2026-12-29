@@ -8,9 +8,9 @@
 
 > v9.1 已发布：全新六页界面、本地文件夹导入、Cover Flow 专辑聚合。已在作者真机验证，待真实用户验证。下载见 [Releases](https://github.com/ZexinLiu725/music-bridge/releases/latest)。
 
-![Music Bridge 最新主窗口，包含 macOS 原生红绿灯，当前未连接 iPod](docs/screenshots/music-bridge-main-v10.jpg)
+![Music Bridge 最新主窗口，包含 macOS 原生红绿灯，当前未连接 iPod](docs/screenshots/music-bridge-main-v91.jpg)
 
-*在 Apple Silicon、macOS 27.2 上从实际运行的应用采集。画面为未连接设备、没有活动任务的状态。*
+*Music Bridge v9.1 主页：粘贴歌单链接、无损下载、导入 iPod。*
 
 ## 把无损歌单，优雅装进 iPod
 

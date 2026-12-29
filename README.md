@@ -8,9 +8,9 @@ English · [简体中文](README.zh-CN.md)
 
 > v9.1 is out: six-page interface, local folder import, Cover Flow album aggregation. Verified on the author's iPod; awaiting wider user validation. Download from [Releases](https://github.com/ZexinLiu725/music-bridge/releases/latest).
 
-![Music Bridge main window with native macOS window controls and no iPod connected](docs/screenshots/music-bridge-main-v10.jpg)
+![Music Bridge main window with native macOS window controls and no iPod connected](docs/screenshots/music-bridge-main-v91.jpg)
 
-*Captured from the running app on Apple Silicon with macOS 27.2. This is the idle state with no device connected.*
+*Music Bridge v9.1 home page: paste a playlist link, download lossless, import to iPod.*
 
 ## Lossless playlists, elegantly into your iPod
 
