@@ -2,23 +2,29 @@
 
 **让歌单继续留在你的 iPod 里。**
 
-面向国内主流播放器歌单迁移与 iPod 手动导入的原生 macOS 应用。通过本地下载工具取得音乐，再选择 Rockbox 或苹果原生音乐库导入。当前可识别的公开歌单链接为 `music.163.com` 和 `music.apple.com`，其他来源尚未接入。
+面向国内主流播放器歌单迁移与 iPod 导入的原生 macOS 应用：粘贴网易云 / QQ 音乐 / 酷狗 / Apple Music 歌单链接，自动匹配 Apple Music ALAC 无损下载，再导入 iPod 原生曲库或 Rockbox。
 
 [English](README.md) · 简体中文
 
-> 当前为源码测试版，软件界面使用简体中文。真实歌单下载与实体 iPod 导入尚未完成端到端验证。
+> v9.1 已发布：全新六页界面、本地文件夹导入、Cover Flow 专辑聚合。已在作者真机验证，待真实用户验证。下载见 [Releases](https://github.com/ZexinLiu725/music-bridge/releases/latest)。
 
 ![Music Bridge 最新主窗口，包含 macOS 原生红绿灯，当前未连接 iPod](docs/screenshots/music-bridge-main-v10.jpg)
 
 *在 Apple Silicon、macOS 27.2 上从实际运行的应用采集。画面为未连接设备、没有活动任务的状态。*
 
-## Apple 母带，一步到 iPod
+## 把无损歌单，优雅装进 iPod
 
-![Music Bridge 宣传图：封面](docs/screenshots/music-bridge-promo-1-cover.jpg)
-
-![Music Bridge 宣传图：原生 macOS 界面](docs/screenshots/music-bridge-promo-2-ui.jpg)
-
-![Music Bridge 宣传图：三步，歌单进 iPod](docs/screenshots/music-bridge-promo-3-flow.jpg)
+<p align="center">
+<img src="docs/screenshots/promo-v9-01_cover.jpg" width="420" alt="Music Bridge 宣发图：封面">
+<img src="docs/screenshots/promo-v9-02_platforms.jpg" width="420" alt="Music Bridge 宣发图：全平台歌单一键无损">
+</p>
+<p align="center">
+<img src="docs/screenshots/promo-v9-03_coverflow.jpg" width="420" alt="Music Bridge 宣发图：Cover Flow 专辑聚合">
+<img src="docs/screenshots/promo-v9-04_ipod_family.jpg" width="420" alt="Music Bridge 宣发图：原生曲库与 Rockbox 双通">
+</p>
+<p align="center">
+<img src="docs/screenshots/promo-v9-05_closing.jpg" width="420" alt="Music Bridge 宣发图：让老朋友重新听见好音乐">
+</p>
 
 **它是什么**
 

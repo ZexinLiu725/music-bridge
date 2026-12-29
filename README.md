@@ -2,21 +2,29 @@
 
 **Keep your playlists on your iPod.**
 
-A native macOS app for migrating playlists from mainstream Chinese music players and manually importing music to Rockbox or stock-firmware iPods. Currently recognized public playlist links are limited to music.163.com and music.apple.com; other sources are not integrated yet.
+A native macOS app that turns NetEase / QQ Music / Kugou / Apple Music playlist links into lossless ALAC downloads and imports them into a stock-firmware or Rockbox iPod.
 
 English · [简体中文](README.zh-CN.md)
 
-> Source beta. The app interface is currently in Simplified Chinese. Live playlist downloads and imports to a physical iPod have not yet completed end-to-end validation.
+> v9.1 is out: six-page interface, local folder import, Cover Flow album aggregation. Verified on the author's iPod; awaiting wider user validation. Download from [Releases](https://github.com/ZexinLiu725/music-bridge/releases/latest).
 
 ![Music Bridge main window with native macOS window controls and no iPod connected](docs/screenshots/music-bridge-main-v10.jpg)
 
 *Captured from the running app on Apple Silicon with macOS 27.2. This is the idle state with no device connected.*
 
-![Music Bridge promo: cover](docs/screenshots/music-bridge-promo-1-cover.jpg)
+## Lossless playlists, elegantly into your iPod
 
-![Music Bridge promo: native macOS interface](docs/screenshots/music-bridge-promo-2-ui.jpg)
-
-![Music Bridge promo: three steps, playlists into your iPod](docs/screenshots/music-bridge-promo-3-flow.jpg)
+<p align="center">
+<img src="docs/screenshots/promo-v9-01_cover.jpg" width="420" alt="Music Bridge 宣发图：封面">
+<img src="docs/screenshots/promo-v9-02_platforms.jpg" width="420" alt="Music Bridge 宣发图：全平台歌单一键无损">
+</p>
+<p align="center">
+<img src="docs/screenshots/promo-v9-03_coverflow.jpg" width="420" alt="Music Bridge 宣发图：Cover Flow 专辑聚合">
+<img src="docs/screenshots/promo-v9-04_ipod_family.jpg" width="420" alt="Music Bridge 宣发图：原生曲库与 Rockbox 双通">
+</p>
+<p align="center">
+<img src="docs/screenshots/promo-v9-05_closing.jpg" width="420" alt="Music Bridge 宣发图：让老朋友重新听见好音乐">
+</p>
 
 ## Get started (prebuilt app, no building)
 
