@@ -56,11 +56,13 @@ enum PlaylistSource: Equatable {
         if host == "y.qq.com" || host.hasSuffix(".y.qq.com") {
             let lowerPath = url.path.lowercased()
             if lowerPath.contains("playlist") || lowerPath.contains("playsquare")
-                || lowerPath.contains("taoge") || lowerPath.contains("fcgi-bin/u") {
+                || lowerPath.contains("taoge") || lowerPath.contains("fcgi-bin/u")
+                || lowerPath.contains("albumdetail") || lowerPath.contains("songdetail")
+                || lowerPath.contains("/album") || lowerPath.contains("/song") {
                 return .qq
             }
             if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
-               items.contains(where: { ["disstid", "tid", "id"].contains($0.name.lowercased()) && !($0.value ?? "").isEmpty }) {
+               items.contains(where: { ["disstid", "tid", "id", "albummid", "songmid", "songid"].contains($0.name.lowercased()) && !($0.value ?? "").isEmpty }) {
                 return .qq
             }
         }
@@ -1422,9 +1424,31 @@ final class BridgeModel: ObservableObject {
                         if activeStorefront != "cn" {
                             log("按 \(activeStorefront.uppercased()) 区曲库匹配（华语曲目自动启用国际中文 + ISRC 精准映射）。")
                         }
-                        let result = try await AppleMusicCatalogClient(storefront: activeStorefront).match(export: export) { [weak self] current, total in
-                            guard let self, self.generation == session else { return }
-                            self.taskDetail = "正在匹配 · \(current) / \(total)"
+                        let result: CatalogMatchResult
+                        do {
+                            result = try await AppleMusicCatalogClient(storefront: activeStorefront).match(export: export) { [weak self] current, total in
+                                guard let self, self.generation == session else { return }
+                                self.taskDetail = "正在匹配 · \(current) / \(total)"
+                            }
+                        } catch AppleMusicCatalogError.noMatches {
+                            let canFallbackToNetease = platform == .netease
+                                && (fallbackEnabled || downloadStrategy == .neteaseFirst)
+                                && resolvedSelection.tracks.contains(where: { $0.neteaseID != nil })
+                            if canFallbackToNetease {
+                                log("Apple Music 曲库未收录该曲目，自动切换网易云备用源直下。")
+                                let allSkipped = resolvedSelection.tracks.map { CatalogTrackQuery(title: $0.title, artist: $0.artist) }
+                                result = CatalogMatchResult(urls: [], matched: 0, skipped: allSkipped, tracks: [], matchedQueries: [], reviews: [])
+                            } else {
+                                let sample = resolvedSelection.tracks.first.map {
+                                    $0.artist.isEmpty ? "《\($0.title)》" : "《\($0.title)》（\($0.artist)）"
+                                } ?? "所选曲目"
+                                let hint = platform == .netease
+                                    ? "该曲目可能为网易云独有或用户自传音频；可在「设置 → 音质与通道」开启网易云备用源补下后重试。"
+                                    : "Apple Music \(activeStorefront.uppercased()) 区曲库中未找到可匹配的正版录音。"
+                                throw NSError(domain: "MusicBridge", code: 404, userInfo: [
+                                    NSLocalizedDescriptionKey: "Apple Music 曲库未收录 \(sample)。\(hint)"
+                                ])
+                            }
                         }
                         try Task.checkCancellation()
                         guard session == generation else { return }
@@ -2210,6 +2234,9 @@ proxy: ""
                             job.entries[index].state = .downloaded
                             job.entries[index].source = "netease"
                             job.entries[index].detail = fetched.format == "flac" ? "网易云直下 · 无损 FLAC" : "网易云直下" + (fetched.bitrateKbps.map { " · 约 \($0) kbps" } ?? "")
+                            if pendingPlaylist?.tracks.contains(where: { $0.title == entry.title && $0.artist == entry.artist }) == false {
+                                pendingPlaylist?.tracks.append(PlaylistSong(title: entry.title, artist: entry.artist, album: entry.album, neteaseID: neteaseID))
+                            }
                             fetchedCount += 1
                             log("备用源补下：《\(entry.title)》· \(entry.artist)（网易云直下，来源已记录）")
                         } catch {
@@ -2266,7 +2293,8 @@ proxy: ""
                     missing = checked.missing
                     localCount = checked.files.count
                 } catch {
-                    fail("下载未确认完成", downloadIssue ?? "无法确认专辑或歌单中的本地歌曲；已有文件均保留。")
+                    let specific = downloadJob?.entries.compactMap(\.detail).first(where: { !$0.isEmpty })
+                    fail("下载未确认完成", downloadIssue ?? specific ?? "无法确认专辑或歌单中的本地歌曲；已有文件均保留。")
                     return
                 }
             } else {

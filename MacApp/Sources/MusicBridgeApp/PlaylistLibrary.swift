@@ -158,11 +158,13 @@ struct PlaylistSelection: Codable, Sendable, Equatable {
 }
 
 enum PlaylistLibraryError: LocalizedError {
-    case invalidPlaylist, incompletePlaylist, noLocalTracks, missingTools, conversionFailed, invalidPath
+    case invalidPlaylist, incompletePlaylist, emptyPlaylist, apiUnavailable(String), noLocalTracks, missingTools, conversionFailed, invalidPath
     var errorDescription: String? {
         switch self {
-        case .invalidPlaylist: return "无法读取歌单或专辑，请检查分享链接。"
+        case .invalidPlaylist: return "无法识别链接中的歌单、专辑或单曲，请确认粘贴的是完整的公开分享链接。"
         case .incompletePlaylist: return "歌单或专辑歌曲信息不完整，已停止处理，避免导入错误内容。"
+        case .emptyPlaylist: return "歌单或专辑里没有可读取的公开曲目（可能为空或未设为公开）。"
+        case .apiUnavailable(let detail): return "平台接口读取失败（\(detail)），请检查网络或稍后重试。"
         case .noLocalTracks: return "没有找到属于这份歌单的本地歌曲，请先完成下载。"
         case .missingTools: return "歌单导入需要 FFmpeg 和 ffprobe，请先安装。"
         case .conversionFailed: return "歌单副本生成或校验失败，原文件已保留。"

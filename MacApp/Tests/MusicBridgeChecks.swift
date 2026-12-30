@@ -144,6 +144,10 @@ struct BridgeChecks {
         precondition(PlaylistSource.identify("https://y.qq.com/w/taoge.html?tid=1234567890") == .qq)
         precondition(PlaylistSource.identify("https://c6.y.qq.com/base/fcgi-bin/u?__=AbCdEf123") == .qq)
         precondition(PlaylistSource.identify("分享歌单《深夜》https://c6.y.qq.com/base/fcgi-bin/u?__=AbCdEf123 (@QQ音乐)") == .qq)
+        precondition(PlaylistSource.identify("https://y.qq.com/n/ryqq/songDetail/0039MnYb0qxYhV") == .qq)
+        precondition(PlaylistSource.identify("https://y.qq.com/n/ryqq/albumDetail/000MkMni19ClKG") == .qq)
+        precondition(PlaylistSource.identify("https://i.y.qq.com/n2/m/share/details/album.html?albummid=000MkMni19ClKG") == .qq)
+        precondition(PlaylistSource.identify("https://i.y.qq.com/n2/m/share/details/song.html?songmid=0039MnYb0qxYhV") == .qq)
         // Corrupt/empty-shell m4a guard (754-byte fMP4 init-only file must be rejected):
         do {
             let badFile = FileManager.default.temporaryDirectory.appendingPathComponent("shell-\(UUID()).m4a")

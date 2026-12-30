@@ -1,5 +1,13 @@
 # 更新日志 / Changelog
 
+## [9.6] — 2026-12-30
+
+### 修复 / Fixed
+- 网易云曲目 Apple Music 未收录时自动切备用源直下（如用户自传 BGM），不再直接报错中止；未开备用源时明确提示哪首未收录。
+  When Apple Music does not carry a NetEase track (e.g. user-uploaded BGM), it now falls back to the NetEase source automatically instead of aborting; without the fallback enabled, the message names the missing track.
+- QQ 音乐单曲、专辑、歌单与手机短链全支持（此前仅公开歌单），报错区分链接无法识别、接口失败与歌单为空。
+  QQ Music single tracks, albums, playlists and mobile short links are all supported (previously public playlists only), with distinct errors for unrecognized links, API failures and empty playlists.
+
 ## [9.5] — 2026-12-30
 
 ### 修复 / Fixed
