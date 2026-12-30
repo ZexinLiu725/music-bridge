@@ -31,9 +31,13 @@ struct PlaylistSelection: Codable, Sendable, Equatable {
             throw PlaylistLibraryError.invalidPlaylist
         }
         var resolved = input
-        if input.host == "163cn.tv" {
+        if input.host?.lowercased() == "163cn.tv" {
             let (_, response) = try await URLSession.shared.data(from: input)
-            guard let final = response.url, final.host == "music.163.com" else { throw PlaylistLibraryError.invalidPlaylist }
+            guard let final = response.url,
+                  let finalHost = final.host?.lowercased(),
+                  (finalHost == "music.163.com" || finalHost.hasSuffix(".music.163.com")) else {
+                throw PlaylistLibraryError.invalidPlaylist
+            }
             resolved = final
         }
         let components = URLComponents(url: resolved, resolvingAgainstBaseURL: false)
@@ -60,8 +64,8 @@ struct PlaylistSelection: Codable, Sendable, Equatable {
               let cover = URL(string: coverString.replacingOccurrences(of: "http://", with: "https://")),
               let items = playlist["trackIds"] as? [[String: Any]] else { throw PlaylistLibraryError.invalidPlaylist }
         let ids = items.compactMap { ($0["id"] as? NSNumber)?.stringValue }
-        guard !ids.isEmpty, ids.count == items.count,
-              ids.count == playlist["trackCount"] as? Int else { throw PlaylistLibraryError.incompletePlaylist }
+        guard !ids.isEmpty else { throw PlaylistLibraryError.incompletePlaylist }
+        let reportedTrackCount = playlist["trackCount"] as? Int
         var songs: [String: PlaylistSong] = [:]
         for start in stride(from: 0, to: ids.count, by: 100) {
             try Task.checkCancellation()
@@ -71,19 +75,21 @@ struct PlaylistSelection: Codable, Sendable, Equatable {
             let response = try await request(detail.url!)
             guard let object = try JSONSerialization.jsonObject(with: response) as? [String: Any],
                   object["code"] as? Int == 200,
-                  let tracks = object["songs"] as? [[String: Any]] else { throw PlaylistLibraryError.incompletePlaylist }
+                  let tracks = object["songs"] as? [[String: Any]] else { continue }
             for track in tracks {
                 guard let trackID = (track["id"] as? NSNumber)?.stringValue,
-                      let title = track["name"] as? String,
-                      let artists = track["artists"] as? [[String: Any]] else { continue }
+                      let title = track["name"] as? String, !title.isEmpty,
+                      let artists = (track["artists"] as? [[String: Any]]) ?? (track["ar"] as? [[String: Any]]) else { continue }
+                let durationMs = (track["dt"] as? NSNumber)?.intValue ?? (track["duration"] as? NSNumber)?.intValue
                 songs[trackID] = PlaylistSong(title: title, artist: artists.compactMap { $0["name"] as? String }.joined(separator: " & "),
-                                              neteaseID: trackID, durationMs: (track["dt"] as? NSNumber)?.intValue)
+                                              neteaseID: trackID, durationMs: durationMs)
             }
         }
         let ordered = ids.compactMap { songs[$0] }
-        guard ordered.count == ids.count else { throw PlaylistLibraryError.incompletePlaylist }
+        guard !ordered.isEmpty else { throw PlaylistLibraryError.incompletePlaylist }
         return PlaylistSelection(id: id, name: name, sourceURL: URL(string: "https://music.163.com/playlist?id=\(id)")!,
-                                 coverURL: cover, tracks: ordered, sourceTrackCount: ordered.count)
+                                 coverURL: cover, tracks: ordered,
+                                 sourceTrackCount: max(ordered.count, reportedTrackCount ?? ordered.count))
     }
 
     static func parseAlbum(_ data: Data, id: String) throws -> PlaylistSelection {
@@ -94,22 +100,23 @@ struct PlaylistSelection: Codable, Sendable, Equatable {
               let name = album["name"] as? String, !name.isEmpty,
               let coverString = album["picUrl"] as? String,
               let cover = URL(string: coverString.replacingOccurrences(of: "http://", with: "https://")),
-              let tracks = envelope["songs"] as? [[String: Any]],
-              let count = album["size"] as? Int, count > 0, tracks.count == count else {
+              let tracks = envelope["songs"] as? [[String: Any]], !tracks.isEmpty else {
             throw PlaylistLibraryError.incompletePlaylist
         }
+        let reportedCount = (album["size"] as? Int) ?? tracks.count
         let songs: [PlaylistSong] = tracks.compactMap { track in
             guard let title = track["name"] as? String, !title.isEmpty,
-                  let artists = track["ar"] as? [[String: Any]] else { return nil }
+                  let artists = (track["ar"] as? [[String: Any]]) ?? (track["artists"] as? [[String: Any]]) else { return nil }
             let artist = artists.compactMap { $0["name"] as? String }.joined(separator: " & ")
             guard !artist.isEmpty else { return nil }
+            let durationMs = (track["dt"] as? NSNumber)?.intValue ?? (track["duration"] as? NSNumber)?.intValue
             return PlaylistSong(title: title, artist: artist, album: name,
                                 neteaseID: (track["id"] as? NSNumber)?.stringValue,
-                                durationMs: (track["dt"] as? NSNumber)?.intValue)
+                                durationMs: durationMs)
         }
-        guard songs.count == count else { throw PlaylistLibraryError.incompletePlaylist }
+        guard !songs.isEmpty else { throw PlaylistLibraryError.incompletePlaylist }
         return PlaylistSelection(id: id, name: name, sourceURL: URL(string: "https://music.163.com/album?id=\(id)")!,
-                                 coverURL: cover, tracks: songs, sourceTrackCount: count)
+                                 coverURL: cover, tracks: songs, sourceTrackCount: max(songs.count, reportedCount))
     }
 
     /// A single-song link becomes a one-track selection, so the rest of
@@ -127,15 +134,16 @@ struct PlaylistSelection: Codable, Sendable, Equatable {
               (track["id"] as? NSNumber)?.stringValue == id,
               let title = track["name"] as? String, !title.isEmpty,
               let artists = (track["ar"] as? [[String: Any]]) ?? (track["artists"] as? [[String: Any]]),
-              let albumInfo = track["al"] as? [String: Any],
+              let albumInfo = (track["al"] as? [String: Any]) ?? (track["album"] as? [String: Any]),
               let coverString = albumInfo["picUrl"] as? String,
               let cover = URL(string: coverString.replacingOccurrences(of: "http://", with: "https://")) else {
             throw PlaylistLibraryError.incompletePlaylist
         }
         let artist = artists.compactMap { $0["name"] as? String }.joined(separator: " & ")
         guard !artist.isEmpty else { throw PlaylistLibraryError.incompletePlaylist }
+        let durationMs = (track["dt"] as? NSNumber)?.intValue ?? (track["duration"] as? NSNumber)?.intValue
         let song = PlaylistSong(title: title, artist: artist,
-                                neteaseID: id, durationMs: (track["dt"] as? NSNumber)?.intValue)
+                                neteaseID: id, durationMs: durationMs)
         return PlaylistSelection(id: id, name: title, sourceURL: URL(string: "https://music.163.com/song?id=\(id)")!,
                                  coverURL: cover, tracks: [song], sourceTrackCount: 1)
     }

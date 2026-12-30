@@ -27,7 +27,7 @@ enum PlaylistSource: Equatable {
             guard let range = Range(match.range, in: trimmed) else { continue }
             let raw = String(trimmed[range]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;!?)》"))
             if let url = lenientURL(from: raw), let host = url.host?.lowercased(),
-               (["music.163.com", "163cn.tv", "music.apple.com", "itunes.apple.com",
+               (["music.163.com", "y.music.163.com", "163cn.tv", "music.apple.com", "itunes.apple.com",
                  "www.kugou.com", "m.kugou.com", "kugou.com"].contains(host)
                 || host == "y.qq.com" || host.hasSuffix(".y.qq.com")),
                url.user == nil, url.password == nil {
@@ -50,7 +50,8 @@ enum PlaylistSource: Equatable {
            url.pathComponents.contains(where: { $0.hasPrefix("pl.") && $0.count > 3 }) { return .apple }
         if host == "music.apple.com", isAppleSongURL(url) { return .apple }
         if host == "music.apple.com", isAppleAlbumURL(url) { return .apple }
-        if host == "music.163.com", ["playlist", "album", "song"].contains(where: { url.path.contains($0) || (url.fragment ?? "").contains($0) }) { return .netease }
+        if (host == "music.163.com" || host == "y.music.163.com"),
+           ["playlist", "album", "song"].contains(where: { url.path.contains($0) || (url.fragment ?? "").contains($0) }) { return .netease }
         if host == "163cn.tv" { return .netease }
         if host == "y.qq.com" || host.hasSuffix(".y.qq.com") {
             let lowerPath = url.path.lowercased()

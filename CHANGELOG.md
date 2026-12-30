@@ -1,5 +1,15 @@
 # 更新日志 / Changelog
 
+## [9.5] — 2026-12-30
+
+### 修复 / Fixed
+- 网易云单曲与移动端链接：修复单曲接口字段解析导致「歌曲或专辑信息不完整」，放行手机 App 的 y.music.163.com 分享域名与 163cn.tv 短链。
+  NetEase single-track and mobile share links: fixed song-detail field parsing that reported incomplete info; y.music.163.com share links and 163cn.tv short links are now accepted.
+- 网易云个人歌单容错：歌单含个别云盘、电台或失效曲目时不再整单拒绝，保留全部有效曲目继续下载。
+  NetEase personal playlists tolerate individual cloud/radio/dead tracks instead of rejecting the whole playlist.
+- QQ 音乐双接口解析：新增现代官方接口并自动分页拉取大歌单，旧接口兜底回退，短链歌单 ID 提取增强。
+  QQ Music dual-endpoint parsing: modern official endpoint with automatic pagination for large playlists, legacy endpoint as fallback, stronger short-link ID extraction.
+
 ## [9.4] — 2026-12-30
 
 ### 修复 / Fixed

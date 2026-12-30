@@ -29,11 +29,22 @@ extension PlaylistSelection {
                 disstid = firstMatch(in: finalURL, patterns: idPatterns)
             }
             if disstid == nil, let html = String(data: bodyData, encoding: .utf8) {
-                disstid = firstMatch(in: html, patterns: idPatterns + ["\"disstid\"\\s*:\\s*\"?(\\d+)\"?"])
+                let unescaped = html.replacingOccurrences(of: "\\/", with: "/")
+                disstid = firstMatch(in: unescaped, patterns: idPatterns + [
+                    "\"disstid\"\\s*:\\s*\"?(\\d+)\"?",
+                    "\"tid\"\\s*:\\s*\"?(\\d+)\"?",
+                    "\"id\"\\s*:\\s*\"?(\\d{7,})\"?"
+                ])
             }
         }
         guard let disstid, !disstid.isEmpty else { throw PlaylistLibraryError.invalidPlaylist }
 
+        // Primary: modern QQ Music musicu.fcg API (handles personal/large playlists cleanly with pagination).
+        if let modern = try? await qqViaMusicU(disstid: disstid) {
+            return modern
+        }
+
+        // Fallback: legacy c.y.qq.com fcg_ucc endpoint.
         var components = URLComponents(string: "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg")!
         components.queryItems = [
             URLQueryItem(name: "type", value: "1"),
@@ -78,6 +89,78 @@ extension PlaylistSelection {
         return PlaylistSelection(id: disstid, name: name,
                                  sourceURL: URL(string: "https://y.qq.com/n/ryqq/playlist/\(disstid)")!,
                                  coverURL: cover, tracks: tracks, sourceTrackCount: tracks.count)
+    }
+
+    private static func qqViaMusicU(disstid: String) async throws -> PlaylistSelection {
+        guard let numericID = Int64(disstid) else { throw PlaylistLibraryError.invalidPlaylist }
+        let pageSize = 200
+        var offset = 0
+        var totalExpected = 0
+        var playlistTitle = ""
+        var coverURL = URL(string: "https://y.qq.com")!
+        var collected: [PlaylistSong] = []
+        var seen = Set<String>()
+
+        for _ in 0..<25 {
+            try Task.checkCancellation()
+            let body: [String: Any] = [
+                "req_0": [
+                    "module": "music.srfDissInfo.aiDissInfo",
+                    "method": "uniform_get_Dissinfo",
+                    "param": [
+                        "disstid": numericID,
+                        "userinfo": 1,
+                        "tag": 1,
+                        "song_begin": offset,
+                        "song_num": pageSize
+                    ]
+                ]
+            ]
+            var req = URLRequest(url: URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!)
+            req.httpMethod = "POST"
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            req.timeoutInterval = 25
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let req0 = root["req_0"] as? [String: Any],
+                  let payload = req0["data"] as? [String: Any],
+                  let songlist = payload["songlist"] as? [[String: Any]] else {
+                throw PlaylistLibraryError.invalidPlaylist
+            }
+            if offset == 0 {
+                let dirinfo = payload["dirinfo"] as? [String: Any]
+                playlistTitle = (dirinfo?["title"] as? String) ?? ""
+                if let pic = (dirinfo?["picurl"] as? String) ?? (dirinfo?["logo"] as? String),
+                   let u = URL(string: pic.replacingOccurrences(of: "http://", with: "https://")) {
+                    coverURL = u
+                }
+                totalExpected = (payload["total_song_num"] as? Int) ?? (dirinfo?["songnum"] as? Int) ?? songlist.count
+            }
+            if songlist.isEmpty { break }
+            var addedThisPage = 0
+            for song in songlist {
+                guard let title = (song["name"] as? String) ?? (song["title"] as? String) ?? (song["songname"] as? String),
+                      !title.isEmpty else { continue }
+                let mid = (song["mid"] as? String) ?? (song["songmid"] as? String)
+                let singers = (song["singer"] as? [[String: Any]])?.compactMap { $0["name"] as? String } ?? []
+                let interval = (song["interval"] as? NSNumber)?.intValue
+                let key = mid ?? "\(title)#\(singers.joined(separator: ","))"
+                guard seen.insert(key).inserted else { continue }
+                collected.append(PlaylistSong(title: title, artist: singers.joined(separator: " & "),
+                                              durationMs: interval.map { $0 * 1000 }, platformID: mid))
+                addedThisPage += 1
+            }
+            offset += songlist.count
+            if offset >= totalExpected || addedThisPage == 0 { break }
+        }
+        guard !playlistTitle.isEmpty, !collected.isEmpty else { throw PlaylistLibraryError.invalidPlaylist }
+        return PlaylistSelection(id: disstid, name: playlistTitle,
+                                 sourceURL: URL(string: "https://y.qq.com/n/ryqq/playlist/\(disstid)")!,
+                                 coverURL: coverURL, tracks: collected, sourceTrackCount: max(collected.count, totalExpected))
     }
 
     // MARK: Kugou

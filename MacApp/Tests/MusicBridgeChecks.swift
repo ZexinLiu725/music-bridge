@@ -10,6 +10,16 @@ struct BridgeChecks {
         precondition(PlaylistSource.identify("分享张国荣的专辑《REMEMBRANCE Leslie》https://163cn.tv/bjJ68pFq (@网易云音乐)") == .netease)
         precondition(PlaylistSource.identify("https://music.163.com/album?id=162353328") == .netease)
         precondition(PlaylistSource.identify("https://music.163.com/song?id=456") == .netease)
+        precondition(PlaylistSource.identify("https://y.music.163.com/m/song?id=186016") == .netease)
+        precondition(PlaylistSource.identify("https://y.music.163.com/m/playlist?id=4909747140") == .netease)
+        // NetEase /api/song/detail returns `album` + `artists` + `duration` (NOT `al` / `dt`):
+        do {
+            let v1SongJSON = Data("""
+            {"code":200,"songs":[{"id":186016,"name":"晴天","artists":[{"name":"周杰伦"}],"album":{"picUrl":"http://p1.music.126.net/test.jpg"},"duration":269000}]}
+            """.utf8)
+            let parsed = try PlaylistSelection.parseSong(v1SongJSON, id: "186016")
+            precondition(parsed.name == "晴天" && parsed.tracks.count == 1 && parsed.tracks[0].artist == "周杰伦" && parsed.tracks[0].durationMs == 269000)
+        }
         precondition(PlaylistSource.identify("https://music.163.com/#/song?id=456") == .netease)
         precondition(PlaylistSource.identify("https://music.apple.com/cn/song/example/123456") == .apple)
         precondition(PlaylistSource.identify("https://music.apple.com/cn/album/example/123456?i=789") == .apple)
