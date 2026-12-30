@@ -142,6 +142,17 @@ final class DownloaderRunner: NSObject {
         return folder.isEmpty ? nil : folder
     }
 
+    static func isWrapperProcessRunning() -> Bool {
+        let pgrep = Process()
+        pgrep.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        pgrep.arguments = ["-f", "wrapper-lite-qemu|wrapper-lite-macos/qemu/bin/qemu-system"]
+        pgrep.standardOutput = FileHandle.nullDevice
+        pgrep.standardError = FileHandle.nullDevice
+        try? pgrep.run()
+        pgrep.waitUntilExit()
+        return pgrep.terminationStatus == 0
+    }
+
     private func waitForWrapper(orStartAt launcherPath: String?,
                                 wrapperURL: URL,
                                 attempts: Int = 45,
@@ -154,7 +165,7 @@ final class DownloaderRunner: NSObject {
                 self.emit("wrapper-lite 已就绪")
                 action()
             case .failure:
-                if self.wrapperProcess?.isRunning != true {
+                if self.wrapperProcess?.isRunning != true && !Self.isWrapperProcessRunning() {
                     guard let launcherPath, FileManager.default.isExecutableFile(atPath: launcherPath) else {
                         failure(RunnerError.wrapperNotReady("未找到 wrapper-lite 启动脚本。请确认 work/wrapper-lite-macos 已存在。"))
                         return

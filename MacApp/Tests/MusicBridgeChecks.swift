@@ -101,6 +101,14 @@ struct BridgeChecks {
         precondition(DownloadLoopGuard.storefront(from: myPlaylist) == "my")
         precondition(DownloadLoopGuard.configStorefront(from: "storefront: \"cn\"\n") == "cn")
         precondition(DownloadLoopGuard.configStorefront(from: DownloadConfiguration.settingStorefront("my", in: "storefront: \"cn\"\n")) == "my")
+        precondition(AppleMusicCatalogClient.preferredLanguageTag(for: "cn") == "zh-Hans-CN")
+        precondition(AppleMusicCatalogClient.preferredLanguageTag(for: "sg") == "zh-Hans-CN")
+        precondition(AppleMusicCatalogClient.preferredLanguageTag(for: "tw") == "zh-Hant-TW")
+        precondition(AppleMusicCatalogClient.preferredLanguageTag(for: "hk") == "zh-Hant-HK")
+        precondition(AppleMusicCatalogClient.preferredLanguageTag(for: "au") == nil)
+        precondition(AppleMusicCatalogClient.preferredLanguageTag(for: "my") == nil)
+        precondition(AppleMusicCatalogClient.containsCJK("晴天"))
+        precondition(!AppleMusicCatalogClient.containsCJK("Sunny Day"))
         // Legacy v8.6 config.yaml migration (preserving user proxy / storefront across ~/MusicBridge root switch):
         do {
             let migDir = FileManager.default.temporaryDirectory.appendingPathComponent("ConfigMigrate-\(UUID())", isDirectory: true)

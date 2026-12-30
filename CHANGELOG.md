@@ -1,5 +1,15 @@
 # 更新日志 / Changelog
 
+## [9.4] — 2026-12-30
+
+### 修复 / Fixed
+- 队列「一直产生新任务」：Apple 直链歌单同一曲目重复输出时按序号原地去重，不再无限追加任务行；同一曲目反复重启达阈值自动止损。
+  Queue no longer spawns endless tasks: repeated per-track output in Apple direct-link playlists is deduplicated in place, with a stop-loss on repeated restarts.
+- 跨区失败重试风暴：匹配前等待账号真实地区就绪、账号地区不再被单曲链接覆盖；无版权曲目直接跳过不重试；连续 6 首硬失败自动暂停队列；杜绝双 QEMU 并发。
+  Cross-region retry storm fixed: matching waits for the real account storefront, which track links can no longer overwrite; unavailable tracks skip without retries; six consecutive hard failures pause the queue; duplicate QEMU instances are prevented.
+- 澳洲/马区/美区等英文商店华语歌单 ISRC 桥接：中文歌名在本区搜不到时，经中文区核验提取 ISRC 反查本区正版直链，精准锁定同一录音。
+  ISRC bridging for Chinese playlists in English-language storefronts (AU/MY/US): when a Chinese title misses locally, the recording is verified via a Chinese storefront and matched back by ISRC.
+
 ## [9.3] — 2026-12-30
 
 ### 修复 / Fixed

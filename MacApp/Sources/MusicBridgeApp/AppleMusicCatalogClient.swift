@@ -59,13 +59,27 @@ enum AppleMusicCatalogError: LocalizedError {
 /// version is skipped instead of being downloaded silently.
 struct AppleMusicCatalogClient: Sendable {
     private let storefront: String
-    private let language: String
+    private let language: String?
+
+    static func preferredLanguageTag(for storefront: String) -> String? {
+        switch storefront.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "cn", "sg": return "zh-Hans-CN"
+        case "tw": return "zh-Hant-TW"
+        case "hk", "mo": return "zh-Hant-HK"
+        case "jp": return "ja"
+        default: return nil
+        }
+    }
+
+    static func containsCJK(_ text: String) -> Bool {
+        text.range(of: "\\p{Han}", options: .regularExpression) != nil
+    }
 
     init(storefront: String = "cn") {
         let code = storefront.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let resolved = (code.count == 2 && code.allSatisfy({ $0.isLetter })) ? code : "cn"
         self.storefront = resolved
-        self.language = resolved == "cn" ? "zh-CN" : (resolved == "tw" || resolved == "hk" ? "zh-Hant" : "en-US")
+        self.language = Self.preferredLanguageTag(for: resolved)
     }
 
     func match(
@@ -97,7 +111,20 @@ struct AppleMusicCatalogClient: Sendable {
             try Task.checkCancellation()
             do {
                 let expectedDuration = durationsAligned ? playlistTracks[index].durationMs : nil
-                let outcome = try await search(query: query, token: token, requiredAlbum: requiredAlbum, expectedDurationMs: expectedDuration)
+                var outcome = try await search(query: query, inStorefront: storefront, languageTag: language,
+                                               token: token, requiredAlbum: requiredAlbum, expectedDurationMs: expectedDuration)
+                // Overseas storefronts (e.g. AU, MY, US, GB, CA) return English/romanized titles
+                // ("Sunny Day · Jay Chou", "Eason Chan") that fail Chinese text similarity against
+                // NetEase/QQ queries ("晴天 · 周杰伦", "陈奕迅"). Bridge via SG/CN Simplified Chinese
+                // catalog to verify the exact recording and map its ISRC / ID back into the user's storefront.
+                if outcome.song == nil, storefront != "cn",
+                   Self.containsCJK(query.title) || Self.containsCJK(query.artist) {
+                    if let bridged = try? await resolveViaChineseBridge(
+                        query: query, token: token, requiredAlbum: requiredAlbum, expectedDurationMs: expectedDuration
+                    ) {
+                        outcome = SearchOutcome(song: bridged, review: nil)
+                    }
+                }
                 if let match = outcome.song {
                     let url = match.url
                     if seen.insert(url).inserted { urls.append(url) }
@@ -151,7 +178,8 @@ struct AppleMusicCatalogClient: Sendable {
         let review: CatalogReviewCandidate?
     }
 
-    private func search(query: CatalogTrackQuery, token: String, requiredAlbum: String?, expectedDurationMs: Int?) async throws -> SearchOutcome {
+    private func search(query: CatalogTrackQuery, inStorefront targetStorefront: String, languageTag: String?,
+                        token: String, requiredAlbum: String?, expectedDurationMs: Int?) async throws -> SearchOutcome {
         // One phrasing often misses songs that are in the catalog: the raw
         // NetEase title may carry version suffixes ("（国）", "(Live)") or the
         // artist may be listed under a different name, which buries the right
@@ -172,6 +200,7 @@ struct AppleMusicCatalogClient: Sendable {
         var bestRejected: (song: CatalogSong, reason: String)?
         for (index, term) in terms.enumerated() {
             let outcome = try await searchOnce(term: term, limit: index == 0 ? 10 : 25,
+                                               inStorefront: targetStorefront, languageTag: languageTag,
                                                query: query, token: token, requiredAlbum: requiredAlbum,
                                                expectedDurationMs: expectedDurationMs)
             if let hit = outcome.song { return SearchOutcome(song: hit, review: nil) }
@@ -194,6 +223,109 @@ struct AppleMusicCatalogClient: Sendable {
         return SearchOutcome(song: nil, review: nil)
     }
 
+    private func resolveViaChineseBridge(
+        query: CatalogTrackQuery,
+        token: String,
+        requiredAlbum: String?,
+        expectedDurationMs: Int?
+    ) async throws -> CatalogSong? {
+        for bridgeStorefront in ["sg", "cn"] where bridgeStorefront != storefront {
+            try Task.checkCancellation()
+            guard let bridgeHit = try? await search(
+                query: query,
+                inStorefront: bridgeStorefront,
+                languageTag: "zh-Hans-CN",
+                token: token,
+                requiredAlbum: requiredAlbum,
+                expectedDurationMs: expectedDurationMs
+            ).song else { continue }
+            if let mapped = try? await resolveInTargetStorefront(
+                bridgeSong: bridgeHit,
+                query: query,
+                token: token,
+                expectedDurationMs: expectedDurationMs
+            ) {
+                return mapped
+            }
+        }
+        return nil
+    }
+
+    private func resolveInTargetStorefront(
+        bridgeSong: CatalogSong,
+        query: CatalogTrackQuery,
+        token: String,
+        expectedDurationMs: Int?
+    ) async throws -> CatalogSong? {
+        let wantLive = Self.isLiveVersion(query.title)
+        func pickBest(from list: [CatalogSearchSong]) -> CatalogSong? {
+            let eligible = list.filter { cand in
+                guard cand.attributes.url != nil else { return false }
+                let candLive = Self.isLiveVersion(cand.attributes.name + " " + (cand.attributes.albumName ?? ""))
+                guard candLive == wantLive else { return false }
+                if let expected = expectedDurationMs, let actual = cand.attributes.durationInMillis {
+                    return abs(actual - expected) <= 3000
+                }
+                return true
+            }
+            guard !eligible.isEmpty else { return nil }
+            let chosen: CatalogSearchSong
+            if let exactID = eligible.first(where: { $0.id == bridgeSong.id }) {
+                chosen = exactID
+            } else if let expected = expectedDurationMs {
+                chosen = eligible.min(by: {
+                    abs(($0.attributes.durationInMillis ?? expected) - expected) < abs(($1.attributes.durationInMillis ?? expected) - expected)
+                }) ?? eligible[0]
+            } else {
+                chosen = eligible[0]
+            }
+            guard let url = chosen.attributes.url else { return nil }
+            return CatalogSong(
+                id: chosen.id,
+                title: chosen.attributes.name,
+                artist: chosen.attributes.artistName,
+                album: chosen.attributes.albumName,
+                url: url,
+                score: bridgeSong.score,
+                durationMs: chosen.attributes.durationInMillis,
+                isrc: chosen.attributes.isrc
+            )
+        }
+
+        if let isrc = bridgeSong.isrc, !isrc.isEmpty {
+            var comps = URLComponents(string: "https://amp-api.music.apple.com/v1/catalog/\(storefront)/songs")!
+            var items = [URLQueryItem(name: "filter[isrc]", value: isrc)]
+            if let language { items.append(URLQueryItem(name: "l", value: language)) }
+            comps.queryItems = items
+            var req = URLRequest(url: comps.url!)
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue("https://music.apple.com", forHTTPHeaderField: "Origin")
+            req.setValue("Music Bridge/1.0", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               let decoded = try? JSONDecoder().decode(CatalogDirectSongsEnvelope.self, from: data),
+               let hit = pickBest(from: decoded.data ?? []) {
+                return hit
+            }
+        }
+
+        if !bridgeSong.id.isEmpty, bridgeSong.id.allSatisfy(\.isNumber) {
+            var comps = URLComponents(string: "https://amp-api.music.apple.com/v1/catalog/\(storefront)/songs/\(bridgeSong.id)")!
+            if let language { comps.queryItems = [URLQueryItem(name: "l", value: language)] }
+            var req = URLRequest(url: comps.url!)
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue("https://music.apple.com", forHTTPHeaderField: "Origin")
+            req.setValue("Music Bridge/1.0", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               let decoded = try? JSONDecoder().decode(CatalogDirectSongsEnvelope.self, from: data),
+               let hit = pickBest(from: decoded.data ?? []) {
+                return hit
+            }
+        }
+        return nil
+    }
+
     /// A title with its version decorations removed: parenthesised segments
     /// and a trailing " - ..." suffix. Used only to build fallback search
     /// terms; candidate scoring always sees the original title.
@@ -203,14 +335,18 @@ struct AppleMusicCatalogClient: Sendable {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func searchOnce(term: String, limit: Int, query: CatalogTrackQuery, token: String, requiredAlbum: String?, expectedDurationMs: Int?) async throws -> (song: CatalogSong?, rejected: CatalogSong?, reason: String?) {
-        var components = URLComponents(string: "https://amp-api.music.apple.com/v1/catalog/\(storefront)/search")!
-        components.queryItems = [
+    private func searchOnce(term: String, limit: Int, inStorefront targetStorefront: String, languageTag: String?,
+                            query: CatalogTrackQuery, token: String, requiredAlbum: String?, expectedDurationMs: Int?) async throws -> (song: CatalogSong?, rejected: CatalogSong?, reason: String?) {
+        var components = URLComponents(string: "https://amp-api.music.apple.com/v1/catalog/\(targetStorefront)/search")!
+        var items = [
             URLQueryItem(name: "term", value: term),
             URLQueryItem(name: "types", value: "songs"),
-            URLQueryItem(name: "limit", value: "\(limit)"),
-            URLQueryItem(name: "l", value: language)
+            URLQueryItem(name: "limit", value: "\(limit)")
         ]
+        if let languageTag {
+            items.append(URLQueryItem(name: "l", value: languageTag))
+        }
+        components.queryItems = items
         var request = URLRequest(url: components.url!)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("https://music.apple.com", forHTTPHeaderField: "Origin")
@@ -245,12 +381,14 @@ struct AppleMusicCatalogClient: Sendable {
                   Self.isLiveVersion(query.title) == Self.isLiveVersion(candidate.attributes.name + " " + (candidate.attributes.albumName ?? "")),
                   query.artist.isEmpty || artistScore >= 0.45 || creditedInTitle else { return nil }
             let song = CatalogSong(
+                id: candidate.id,
                 title: candidate.attributes.name,
                 artist: candidate.attributes.artistName,
                 album: candidate.attributes.albumName,
                 url: url,
                 score: score(query: query, candidate: candidate),
-                durationMs: candidate.attributes.durationInMillis
+                durationMs: candidate.attributes.durationInMillis,
+                isrc: candidate.attributes.isrc
             )
             let durationOK: Bool
             if let expected = expectedDurationMs, let actual = song.durationMs {
@@ -381,7 +519,12 @@ private struct CatalogSongResults: Decodable {
     let data: [CatalogSearchSong]
 }
 
+private struct CatalogDirectSongsEnvelope: Decodable {
+    let data: [CatalogSearchSong]?
+}
+
 private struct CatalogSearchSong: Decodable {
+    let id: String
     let attributes: CatalogSearchAttributes
 }
 
@@ -391,13 +534,16 @@ private struct CatalogSearchAttributes: Decodable {
     let url: String?
     let albumName: String?
     let durationInMillis: Int?
+    let isrc: String?
 }
 
 private struct CatalogSong: Sendable {
+    let id: String
     let title: String
     let artist: String
     let album: String?
     let url: String
     let score: Double
     let durationMs: Int?
+    let isrc: String?
 }
