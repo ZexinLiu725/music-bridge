@@ -149,11 +149,19 @@ enum DownloadLoopGuard {
 
         mutating func observe(percent: Double, decrypting: Bool) -> Bool {
             if decrypting { sawDecrypting = true }
+            // Reaching >= 95% means the current download/decryption phase completed normally;
+            // reset peak/resets so the next phase or next track starting at 0% is never misclassified as a loop.
+            if percent >= 95 {
+                peak = 0
+                resets = 0
+                sawDecrypting = false
+                return false
+            }
             if percent >= peak {
                 peak = percent
                 return false
             }
-            if sawDecrypting, peak >= 8, percent <= peak - 5 {
+            if sawDecrypting, peak >= 8, peak < 90, percent <= peak - 5 {
                 resets += 1
                 peak = percent
                 return resets >= 2
@@ -305,6 +313,9 @@ final class BridgeModel: ObservableObject {
     /// download that cannot succeed.
     private var neteasePrefetchNotes: [String: String] = [:]
     private var jobCurrentIndex: Int?
+    private var appleBatchTrackIndex: Int?
+    private var appleBatchTrackError: String?
+    private var appleBatchTrackSkipped = false
     private var jobBaseline: [URL: FileSignature] = [:]
     private var songWatchdog: Task<Void, Never>?
     private var appleLoginPoll: Task<Void, Never>?
@@ -1302,7 +1313,9 @@ final class BridgeModel: ObservableObject {
                         }
                     }
                     if downloadJob == nil {
-                        let result = try await AppleMusicCatalogClient().match(export: export) { [weak self] current, total in
+                        let activeStorefront = (try? String(contentsOf: root.appendingPathComponent("config.yaml"), encoding: .utf8))
+                            .flatMap(DownloadLoopGuard.configStorefront(from:)) ?? "cn"
+                        let result = try await AppleMusicCatalogClient(storefront: activeStorefront).match(export: export) { [weak self] current, total in
                             guard let self, self.generation == session else { return }
                             self.taskDetail = "正在匹配 · \(current) / \(total)"
                         }
@@ -1486,26 +1499,90 @@ proxy: ""
 
     private func receive(_ line: String) {
         guard busy else { return }
+        let isBatchAppleList = pendingPlaylist == nil && jobCurrentIndex != nil
         let decrypting = line.localizedCaseInsensitiveContains("decrypting")
+        let downloading = line.localizedCaseInsensitiveContains("downloading")
         var percentValue: Double?
         if let range = line.range(of: "(?<![0-9])\\d{1,3}%", options: .regularExpression),
            let value = Double(line[range].dropLast()) {
             percentValue = min(100, max(0, value))
         }
-        // Reset per-track loop detector whenever amdl advances to the next track
-        // in a whole-playlist / whole-album run, so normal track transitions never
-        // false-trigger, while a single stuck track (0-11% loop) is still caught.
+        // Track per-song progress and failures inside whole Apple Music playlists/albums
+        // so the Queue page's "跳过与异常" tab shows every skipped/failed song clearly.
         if let range = line.range(of: "Track \\d+ of \\d+", options: .regularExpression) {
             let words = line[range].split(separator: " ")
             if let current = Int(words[1]), let total = Int(words[3]) {
                 queue = total
-                taskDetail = "正在处理 · \(current) / \(total)（本次新增 \(completed) 首）"
+                let tail = String(line[range.upperBound...])
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ":： \t\r\n"))
+                let trackTitle = tail.isEmpty ? "第 \(current) 首" : tail
+                taskDetail = "正在处理 · \(current) / \(total)：\(trackTitle)"
                 loopDetector = DownloadLoopGuard.ProgressLoopDetector()
                 lastDownloadActivity = Date()
+                if isBatchAppleList, var job = downloadJob {
+                    if let prevIdx = appleBatchTrackIndex, job.entries.indices.contains(prevIdx),
+                       job.entries[prevIdx].state == .downloading {
+                        if let err = appleBatchTrackError {
+                            job.entries[prevIdx].state = appleBatchTrackSkipped ? .skipped : .failed
+                            job.entries[prevIdx].detail = err
+                        } else {
+                            job.entries[prevIdx].state = .downloaded
+                            job.entries[prevIdx].detail = "已处理"
+                        }
+                    }
+                    appleBatchTrackError = nil
+                    appleBatchTrackSkipped = false
+                    let entry = DownloadJobEntry(title: trackTitle, artist: "", url: nil, state: .downloading, detail: "第 \(current) / \(total) 首")
+                    if current == 1, job.entries.count == 1, job.entries[0].url != nil {
+                        job.entries[0] = entry
+                        appleBatchTrackIndex = 0
+                    } else {
+                        job.entries.append(entry)
+                        appleBatchTrackIndex = job.entries.count - 1
+                    }
+                    job.updatedAt = Date()
+                    downloadJob = job
+                    skipped = job.entries.filter { $0.state == .skipped }.count
+                }
             }
         }
+        if isBatchAppleList, let curIdx = appleBatchTrackIndex, var job = downloadJob, job.entries.indices.contains(curIdx) {
+            let lower = line.lowercased()
+            if lower.contains("already exists locally") || lower.contains("file already exists") {
+                job.entries[curIdx].state = .downloaded
+                job.entries[curIdx].detail = "本地已存在，无需重复下载"
+                job.updatedAt = Date()
+                downloadJob = job
+            } else {
+                var detectedReason: String?
+                var isSkip = false
+                if lower.contains("not available") || lower.contains("unavailable") || lower.contains("no salable") {
+                    detectedReason = "当前地区/账号不可用，已跳过"
+                    isSkip = true
+                } else if lower.contains("skipping") && !lower.contains("skipping conversion") {
+                    detectedReason = "下载器已跳过该曲目"
+                    isSkip = true
+                } else if lower.contains("failed to rip song") || lower.contains("error downloading") || lower.contains("failed to get") || lower.contains("detected alac error") {
+                    detectedReason = "曲目下载或解密失败"
+                    isSkip = false
+                }
+                if let detectedReason {
+                    appleBatchTrackError = detectedReason
+                    appleBatchTrackSkipped = isSkip
+                    job.entries[curIdx].state = isSkip ? .skipped : .failed
+                    job.entries[curIdx].detail = detectedReason
+                    job.updatedAt = Date()
+                    downloadJob = job
+                    skipped = job.entries.filter { $0.state == .skipped }.count
+                    log("\(isSkip ? "跳过" : "异常")：\(job.entries[curIdx].title)（\(detectedReason)）")
+                }
+            }
+        }
+        if downloading {
+            loopDetector = DownloadLoopGuard.ProgressLoopDetector()
+        }
         // Progress that only repeats or falls back must not refresh the idle watchdog.
-        if percentValue == nil || percentValue! > loopDetector.peak {
+        if percentValue == nil || percentValue! > loopDetector.peak || percentValue! >= 95 {
             lastDownloadActivity = Date()
         }
         // Do not surface raw subprocess output: it may contain account/session values.
@@ -1514,7 +1591,10 @@ proxy: ""
         }
         if let percentValue {
             percent = percentValue
-            if jobCurrentIndex != nil,
+            // Only terminate on encapsulation loop for single-song amdl runs (pendingPlaylist != nil).
+            // Whole Apple playlists run all 100+ tracks in one amdl process; killing amdl mid-playlist
+            // would abort all remaining tracks.
+            if !isBatchAppleList, jobCurrentIndex != nil,
                loopDetector.observe(percent: percentValue, decrypting: decrypting),
                !songLoopFailure {
                 songLoopFailure = true
@@ -1522,7 +1602,7 @@ proxy: ""
                 log("封装失败：检测到进度反复回退循环，已快速终止并避免无限重试。")
                 runner.terminateCurrentDownload()
             }
-        } else if decrypting, jobCurrentIndex != nil {
+        } else if decrypting, !isBatchAppleList, jobCurrentIndex != nil {
             _ = loopDetector.observe(percent: loopDetector.peak, decrypting: true)
         }
         if decrypting, !songLoopFailure { taskDetail = "正在封装音频" }
@@ -1597,7 +1677,31 @@ proxy: ""
             }
             guard var job = downloadJob, let idx = jobCurrentIndex, job.entries.indices.contains(idx) else { wrapUpDownload(); return }
             var retryDelay: Int?
-            if loopFailure {
+            if isBatchAppleList, let lastTrackIdx = appleBatchTrackIndex, job.entries.indices.contains(lastTrackIdx) {
+                if job.entries[lastTrackIdx].state == .downloading {
+                    if let err = appleBatchTrackError {
+                        job.entries[lastTrackIdx].state = appleBatchTrackSkipped ? .skipped : .failed
+                        job.entries[lastTrackIdx].detail = err
+                    } else if timedOut {
+                        job.entries[lastTrackIdx].state = .timedOut
+                        job.entries[lastTrackIdx].detail = "长时间无进展，已跳过"
+                    } else if status != 0 && changed.isEmpty {
+                        job.entries[lastTrackIdx].state = .failed
+                        job.entries[lastTrackIdx].detail = "下载器退出代码 \(status)"
+                    } else {
+                        job.entries[lastTrackIdx].state = .downloaded
+                        job.entries[lastTrackIdx].detail = "已处理"
+                    }
+                }
+                appleBatchTrackIndex = nil
+                appleBatchTrackError = nil
+                appleBatchTrackSkipped = false
+                skipped = job.entries.filter { $0.state == .skipped }.count
+                let failedCount = job.entries.filter { $0.state == .failed || $0.state == .timedOut }.count
+                if skipped > 0 || failedCount > 0 {
+                    log("整单下载结束：新增 \(changed.count) 首，跳过 \(skipped) 首，异常 \(failedCount) 首（详见队列「跳过与异常」）。")
+                }
+            } else if loopFailure {
                 // Terminal on first sight: retrying immediately only loops again.
                 job.entries[idx].state = isBatchAppleList && !changed.isEmpty ? .downloaded : .failed
                 job.entries[idx].detail = isBatchAppleList
@@ -1659,16 +1763,23 @@ proxy: ""
         downloadJob = job
         persistJob()
         jobCurrentIndex = idx
+        appleBatchTrackIndex = nil
+        appleBatchTrackError = nil
+        appleBatchTrackSkipped = false
         songTimedOut = false
         songLoopFailure = false
         loopDetector = DownloadLoopGuard.ProgressLoopDetector()
         percent = 0
         lastDownloadActivity = Date()
-        if let linkRegion = DownloadLoopGuard.storefront(from: url),
-           let config = try? String(contentsOf: root.appendingPathComponent("config.yaml"), encoding: .utf8),
-           let configRegion = DownloadLoopGuard.configStorefront(from: config),
-           linkRegion != configRegion {
-            log("地区预检：\(job.entries[idx].title) 链接为 \(linkRegion) 区，当前配置为 \(configRegion) 区；若账号不在 \(linkRegion) 区，部分曲目可能不可用。")
+        if let linkRegion = DownloadLoopGuard.storefront(from: url) {
+            let configURL = root.appendingPathComponent("config.yaml")
+            if let config = try? String(contentsOf: configURL, encoding: .utf8),
+               let configRegion = DownloadLoopGuard.configStorefront(from: config),
+               linkRegion != configRegion {
+                let updated = DownloadConfiguration.settingStorefront(linkRegion, in: config)
+                try? updated.write(to: configURL, atomically: true, encoding: .utf8)
+                log("地区自适应：检测到链接为 \(linkRegion) 区，已自动将下载配置由 \(configRegion) 区切换为 \(linkRegion) 区。")
+            }
         }
         let total = job.entries.filter { $0.url != nil }.count
         let done = job.entries.filter { $0.state == .downloaded }.count
@@ -1926,9 +2037,18 @@ proxy: ""
                     fail("下载未确认完成", downloadIssue ?? "无法确认专辑或歌单中的本地歌曲；已有文件均保留。")
                     return
                 }
-            } else if changed.isEmpty {
-                fail("下载未确认完成", downloadIssue ?? "未发现新增或更新的音频；可能已存在，也可能下载器未成功，请检查下载目录和服务。")
-                return
+            } else {
+                let jobDone = downloadJob?.entries.filter { $0.state == .downloaded }.count ?? 0
+                let jobAttention = downloadJob?.entries.filter { $0.state == .skipped || $0.state == .failed || $0.state == .timedOut }.count ?? 0
+                missing = jobAttention
+                if jobDone > 0 { localCount = jobDone }
+                if changed.isEmpty && jobDone == 0 {
+                    let reason = jobAttention > 0
+                        ? "共 \(jobAttention) 首跳过或异常（可在队列「跳过与异常」查看具体曲目与原因）。"
+                        : "未发现新增或更新的音频；可能已存在，也可能下载器未成功，请检查下载目录和服务。"
+                    fail("下载未确认完成", downloadIssue ?? reason)
+                    return
+                }
             }
             if let downloadIssue {
                 fail("下载未确认完成", downloadIssue)
@@ -1969,9 +2089,9 @@ proxy: ""
             for warning in healthWarnings { log("体检：\(warning)") }
             busy = false
             completed = changed.count; percent = 100
-            phase = missing > 0 ? "下载结束 · 有未匹配歌曲" : "下载完成"
-            taskTitle = "新增或更新 \(changed.count) 首" + (localCount.map { " · 本地匹配 \($0) 首" } ?? "")
-            taskDetail = missing > 0 ? "仍有 \(missing) 首未匹配或未下载；不会生成完整歌单" : "本地检查完成；不会自动导入设备"
+            phase = missing > 0 ? "下载结束 · 含跳过或异常" : "下载完成"
+            taskTitle = "新增或更新 \(changed.count) 首" + (localCount.map { " · 本地就绪 \($0) 首" } ?? "")
+            taskDetail = missing > 0 ? "另有 \(missing) 首跳过或未下载（可在队列「跳过与异常」查看明细）" : "本地检查完成；不会自动导入设备"
             log("下载器结束；新增或更新 \(changed.count) 个音频文件，\(missing) 首未匹配或未下载。")
             if var job = downloadJob {
                 job.finishedAt = Date()

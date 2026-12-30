@@ -47,6 +47,18 @@ enum DownloadConfiguration {
         }
         return configuration + (configuration.hasSuffix("\n") ? "" : "\n") + replacement + "\n"
     }
+
+    static func settingStorefront(_ storefront: String, in configuration: String) -> String {
+        let code = storefront.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard code.count == 2, code.allSatisfy({ $0.isLetter }) else { return configuration }
+        let replacement = "storefront: \"\(code)\""
+        if let range = configuration.range(of: "(?m)^storefront:[^\\n]*", options: .regularExpression) {
+            var result = configuration
+            result.replaceSubrange(range, with: replacement)
+            return result
+        }
+        return configuration + (configuration.hasSuffix("\n") ? "" : "\n") + replacement + "\n"
+    }
 }
 
 enum AudioQuality: String, CaseIterable, Identifiable {

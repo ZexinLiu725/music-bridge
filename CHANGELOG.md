@@ -1,5 +1,15 @@
 # 更新日志 / Changelog
 
+## [9.2] — 2026-12-30
+
+### 修复 / Fixed
+- 跨区 Apple Music 歌单直链（如马来西亚区）整单下载被防卡死熔断误杀：多曲连续输出时正常切歌的进度 100% → 0% 被误判为死循环。现在正常完结重置计数、仅低位回退计入死循环，整单模式不再强杀进程。
+  Cross-region Apple Music playlist links (e.g. Malaysia storefront) were being killed by the anti-stall detector: normal track changes (progress 100% -> 0%) in a continuous multi-track run were miscounted as a loop. Completion now resets the counter, only low-progress rollbacks count, and whole-playlist mode no longer force-kills the process.
+- 跨区 storefront 自动同步：Apple 链接的地区码（my/us/jp/hk/tw 等）自动写入配置，跨平台匹配也不再硬编码国区。
+  The storefront from an Apple link (my/us/jp/hk/tw, etc.) now syncs into the config automatically, and cross-platform matching no longer hardcodes the China storefront.
+- Apple 直链歌单逐首状态透出：队列页实时展开每首的进度、已存在跳过与异常，重跑已有歌单不误报失败。
+  Apple direct-link playlists now expand into per-track queue items with live status; already-downloaded tracks show as skipped instead of failing the rerun.
+
 ## [9.1] — 2026-12-29
 
 ### 修复 / Fixed

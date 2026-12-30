@@ -83,6 +83,11 @@ struct BridgeChecks {
         for value in [0.0, 11, 40, 80, 100] {
             precondition(!healthyDetector.observe(percent: value, decrypting: true))
         }
+        // Multi-track playlist transitions (100% -> 0% across many songs) must NEVER trigger loop termination:
+        var multiTrackDetector = DownloadLoopGuard.ProgressLoopDetector()
+        for value in [0.0, 50, 100, 0, 50, 100, 0, 50, 100, 0, 45, 100] {
+            precondition(!multiTrackDetector.observe(percent: value, decrypting: true))
+        }
         var oneResetDetector = DownloadLoopGuard.ProgressLoopDetector()
         for value in [0.0, 11, 0, 50, 100] {
             precondition(!oneResetDetector.observe(percent: value, decrypting: true))
@@ -95,6 +100,7 @@ struct BridgeChecks {
         precondition(PlaylistSource.identify(myPlaylist) == .apple)
         precondition(DownloadLoopGuard.storefront(from: myPlaylist) == "my")
         precondition(DownloadLoopGuard.configStorefront(from: "storefront: \"cn\"\n") == "cn")
+        precondition(DownloadLoopGuard.configStorefront(from: DownloadConfiguration.settingStorefront("my", in: "storefront: \"cn\"\n")) == "my")
         // QQ Music link recognition across web, mobile taoge, ryqq_v2, and c6 short share URLs:
         precondition(PlaylistSource.identify("https://y.qq.com/n/ryqq/playlist/1234567890") == .qq)
         precondition(PlaylistSource.identify("https://y.qq.com/n/ryqq_v2/playlist/1234567890") == .qq)

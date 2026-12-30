@@ -58,8 +58,15 @@ enum AppleMusicCatalogError: LocalizedError {
 /// song URLs. Only high-confidence matches are returned, so an ambiguous
 /// version is skipped instead of being downloaded silently.
 struct AppleMusicCatalogClient: Sendable {
-    private let storefront = "cn"
-    private let language = "zh-CN"
+    private let storefront: String
+    private let language: String
+
+    init(storefront: String = "cn") {
+        let code = storefront.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolved = (code.count == 2 && code.allSatisfy({ $0.isLetter })) ? code : "cn"
+        self.storefront = resolved
+        self.language = resolved == "cn" ? "zh-CN" : (resolved == "tw" || resolved == "hk" ? "zh-Hant" : "en-US")
+    }
 
     func match(
         export: PlaylistExport,
