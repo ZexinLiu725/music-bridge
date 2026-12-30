@@ -101,6 +101,24 @@ struct BridgeChecks {
         precondition(DownloadLoopGuard.storefront(from: myPlaylist) == "my")
         precondition(DownloadLoopGuard.configStorefront(from: "storefront: \"cn\"\n") == "cn")
         precondition(DownloadLoopGuard.configStorefront(from: DownloadConfiguration.settingStorefront("my", in: "storefront: \"cn\"\n")) == "my")
+        // Legacy v8.6 config.yaml migration (preserving user proxy / storefront across ~/MusicBridge root switch):
+        do {
+            let migDir = FileManager.default.temporaryDirectory.appendingPathComponent("ConfigMigrate-\(UUID())", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: migDir) }
+            let oldRoot = migDir.appendingPathComponent("old-downloads", isDirectory: true)
+            let newRoot = migDir.appendingPathComponent("new-musicbridge", isDirectory: true)
+            try FileManager.default.createDirectory(at: oldRoot, withIntermediateDirectories: true)
+            let unrelatedYAML = migDir.appendingPathComponent("unrelated.yaml")
+            try "hello: world\n".write(to: unrelatedYAML, atomically: true, encoding: .utf8)
+            let legacyYAML = oldRoot.appendingPathComponent("config.yaml")
+            try "lite-server: \"http://127.0.0.1:12340\"\nalac-save-folder: AM-DL downloads\nstorefront: \"hk\"\nproxy: \"http://127.0.0.1:7890\"\n".write(to: legacyYAML, atomically: true, encoding: .utf8)
+            let picked = BridgeModel.migrateLegacyConfigIfNeeded(to: newRoot, candidates: [unrelatedYAML, legacyYAML])
+            precondition(picked == legacyYAML)
+            let migratedText = try String(contentsOf: newRoot.appendingPathComponent("config.yaml"), encoding: .utf8)
+            precondition(migratedText.contains("proxy: \"http://127.0.0.1:7890\"") && DownloadLoopGuard.configStorefront(from: migratedText) == "hk")
+            // Never overwrite an already-existing config.yaml in targetRoot:
+            precondition(BridgeModel.migrateLegacyConfigIfNeeded(to: newRoot, candidates: [legacyYAML]) == nil)
+        }
         // QQ Music link recognition across web, mobile taoge, ryqq_v2, and c6 short share URLs:
         precondition(PlaylistSource.identify("https://y.qq.com/n/ryqq/playlist/1234567890") == .qq)
         precondition(PlaylistSource.identify("https://y.qq.com/n/ryqq_v2/playlist/1234567890") == .qq)

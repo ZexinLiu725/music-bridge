@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             project = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("MusicBridge", isDirectory: true)
             try? FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+            _ = BridgeModel.migrateLegacyConfigIfNeeded(to: project, bundleURL: Bundle.main.bundleURL)
         }
         model = BridgeModel(root: project)
         installMenus()

@@ -107,6 +107,7 @@ struct QueuePageView: View {
     @ObservedObject var model: BridgeModel
     let onGoHome: () -> Void
     let onGoImport: () -> Void
+    var onOpenSettings: ((SettingsPage.Section) -> Void)? = nil
 
     @State private var filter: Filter = .all
 
@@ -166,6 +167,10 @@ struct QueuePageView: View {
                 }
             }
 
+            if model.failed && !model.busy {
+                queueErrorBanner
+            }
+
             queueOverviewCard
 
             if !model.reviewableSkips.isEmpty {
@@ -174,6 +179,47 @@ struct QueuePageView: View {
 
             queueListSection
         }
+    }
+
+    private var queueErrorBanner: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 15))
+                .foregroundStyle(Paint.red)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.taskTitle)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Paint.ink)
+                Text(model.taskDetail)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Paint.secondary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 10)
+            HStack(spacing: 8) {
+                if let onOpenSettings {
+                    if model.componentsMissing {
+                        Button("下载组件") { onOpenSettings(.components) }
+                            .buttonStyle(MBPrimaryButtonStyle(height: 26, horizontalPadding: 10))
+                    } else if !model.wrapperReady {
+                        Button("检查登录") { onOpenSettings(.appleAccount) }
+                            .buttonStyle(MBPrimaryButtonStyle(height: 26, horizontalPadding: 10))
+                    }
+                    Button("查看日志") { onOpenSettings(.logs) }
+                        .buttonStyle(MBSecondaryButtonStyle(height: 26, horizontalPadding: 10))
+                }
+                Button("知道了") { model.dismissFailure() }
+                    .buttonStyle(MBSecondaryButtonStyle(height: 26, horizontalPadding: 10))
+            }
+        }
+        .padding(15)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Paint.red.opacity(0.35), lineWidth: 1)
+        )
     }
 
     private var queueOverviewCard: some View {

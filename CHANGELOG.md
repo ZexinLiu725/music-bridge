@@ -1,5 +1,17 @@
 # 更新日志 / Changelog
 
+## [9.3] — 2026-12-30
+
+### 修复 / Fixed
+- 老用户升级无损迁移：从 v8.6 升级后自动扫描旧位置的 config.yaml 并迁移（保留手配的 proxy、storefront 等），同时双写备份，挪动或重装 App 不再丢配置。
+  Lossless upgrade migration: config.yaml from v8.6-era locations is found and migrated automatically (keeping hand-tuned proxy/storefront), with a backup copy so moving or reinstalling the app never loses settings.
+- 启动后台预热下载服务：打开 App 即静默唤醒 wrapper，冷启动等待放宽到 45 秒；已登录老用户唤醒期间显示「正在唤醒 / 待机就绪」，不再误报未登录。
+  The download service now pre-warms in the background at launch with a 45s cold-start window; signed-in users see "waking up / standby" instead of a false signed-out warning.
+- 自动读取登录账号真实所属区并对齐 storefront 与跨平台匹配地区。
+  The signed-in account's real storefront is read from the service status and aligned automatically.
+- 队列页报错横幅：下载失败时顶部红色横幅说明原因，并提供「下载组件 / 检查登录 / 查看日志」快捷入口。
+  The queue page now shows a prominent error banner with one-click fixes (provision components / check sign-in / view logs).
+
 ## [9.2] — 2026-12-30
 
 ### 修复 / Fixed

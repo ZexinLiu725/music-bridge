@@ -240,6 +240,8 @@ final class BridgeModel: ObservableObject {
     }
     @Published private(set) var deviceIOFailure = false
     @Published var wrapperReady = false
+    @Published private(set) var wrapperStarting = false
+    @Published private(set) var accountStorefront: String?
     @Published var checkingService = false
     @Published var connectionDetail = "尚未检查本地服务"
     @Published private(set) var neteaseNickname: String?
@@ -319,6 +321,7 @@ final class BridgeModel: ObservableObject {
     private var jobBaseline: [URL: FileSignature] = [:]
     private var songWatchdog: Task<Void, Never>?
     private var appleLoginPoll: Task<Void, Never>?
+    private var wrapperWarmupTask: Task<Void, Never>?
     private var appleServiceProcess: Process?
     private var songTimedOut = false
     private var songLoopFailure = false
@@ -348,6 +351,7 @@ final class BridgeModel: ObservableObject {
         originalCover = preferences.object(forKey: "originalCover") as? Bool ?? true
         ipodCover256 = preferences.object(forKey: "ipodCover256") as? Bool ?? true
         appleServiceSeenReady = preferences.bool(forKey: "appleServiceWasReady")
+        accountStorefront = preferences.string(forKey: "appleAccountStorefront")
         fallbackEnabled = preferences.object(forKey: "fallbackSourceEnabled") as? Bool ?? true
         downloadStrategy = DownloadStrategy(rawValue: preferences.string(forKey: "downloadStrategy") ?? "") ?? .appleFirst
         // Default to the 48 kHz lossless tier: higher sample rates stutter on
@@ -790,6 +794,7 @@ final class BridgeModel: ObservableObject {
         hasComponentResumeData = files.fileExists(atPath: componentsResumeFile.path)
         if !missing.isEmpty {
             wrapperReady = false
+            wrapperStarting = false
             connectionDetail = "组件缺失：\(missing.joined(separator: "、"))"
             if appleLoginNote == nil,
                !files.fileExists(atPath: wrapperDir.appendingPathComponent("login-local.sh").path) {
@@ -803,22 +808,105 @@ final class BridgeModel: ObservableObject {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard !shutDown else { return }
             let status = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            wrapperReady = (response as? HTTPURLResponse)?.statusCode == 200 && (status?["code"] as? Int) == 0
-            if wrapperReady { appleLoginNote = nil }
-            if wrapperReady, !appleServiceSeenReady {
-                appleServiceSeenReady = true
-                preferences.set(true, forKey: "appleServiceWasReady")
+            let isReady = (response as? HTTPURLResponse)?.statusCode == 200 && (status?["code"] as? Int) == 0
+            wrapperReady = isReady
+            if isReady {
+                wrapperStarting = false
+                appleLoginNote = nil
+                if !appleServiceSeenReady {
+                    appleServiceSeenReady = true
+                    preferences.set(true, forKey: "appleServiceWasReady")
+                }
+                if let dataObj = status?["data"] as? [String: Any],
+                   let regions = dataObj["regions"] as? [String],
+                   let firstRegion = regions.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   firstRegion.count == 2, firstRegion.allSatisfy({ $0.isLetter }) {
+                    if accountStorefront != firstRegion {
+                        accountStorefront = firstRegion
+                        preferences.set(firstRegion, forKey: "appleAccountStorefront")
+                        syncConfigStorefrontIfNeeded(firstRegion, reason: "账号登录地区")
+                    }
+                }
             }
-            connectionDetail = wrapperReady ? "本地下载服务已就绪 · 组件齐全" : "服务响应异常；点击开始后将重试"
+            connectionDetail = wrapperReady
+                ? ("本地下载服务已就绪" + (accountStorefront.map { " · \($0.uppercased()) 区" } ?? " · 组件齐全"))
+                : "服务响应异常；点击开始后将重试"
         } catch {
             guard !shutDown else { return }
             wrapperReady = false
-            connectionDetail = "服务尚未启动；点击开始后自动启动"
-            if appleLoginNote == nil,
-               !FileManager.default.fileExists(atPath: wrapperDir.appendingPathComponent("login-local.sh").path) {
-                appleLoginNote = "没找到登录组件：先到设置页点「一键备齐组件」，等它装好再回来点登录。"
+            if usesSystemDeviceProvider && (appleServiceSeenReady || dataDiskValid()) {
+                warmupWrapperInBackground()
+                connectionDetail = wrapperStarting
+                    ? "正在后台启动本地下载服务（约 15–20 秒）…"
+                    : "本地组件已就绪；点击开始后自动唤醒服务"
+            } else {
+                wrapperStarting = false
+                connectionDetail = "服务尚未启动；点击开始后自动启动"
+                if appleLoginNote == nil,
+                   !FileManager.default.fileExists(atPath: wrapperDir.appendingPathComponent("login-local.sh").path) {
+                    appleLoginNote = "没找到登录组件：先到设置页点「一键备齐组件」，等它装好再回来点登录。"
+                }
             }
         }
+    }
+
+    private func warmupWrapperInBackground() {
+        guard wrapperWarmupTask == nil, !shutDown, !componentsMissing, dataDiskValid() else { return }
+        wrapperStarting = true
+        ensureAppleServiceRunning()
+        wrapperWarmupTask = Task { [weak self] in
+            defer { self?.wrapperWarmupTask = nil }
+            for _ in 0..<16 {
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, !Task.isCancelled, !self.shutDown else { return }
+                var req = URLRequest(url: URL(string: "http://127.0.0.1:12340/status")!)
+                req.timeoutInterval = 1.5
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   (resp as? HTTPURLResponse)?.statusCode == 200,
+                   let status = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                    let code = status["code"] as? Int
+                    if code == 0 {
+                        self.wrapperReady = true
+                        self.wrapperStarting = false
+                        self.appleLoginNote = nil
+                        if !self.appleServiceSeenReady {
+                            self.appleServiceSeenReady = true
+                            self.preferences.set(true, forKey: "appleServiceWasReady")
+                        }
+                        if let dataObj = status["data"] as? [String: Any],
+                           let regions = dataObj["regions"] as? [String],
+                           let firstRegion = regions.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                           firstRegion.count == 2, firstRegion.allSatisfy({ $0.isLetter }) {
+                            self.accountStorefront = firstRegion
+                            self.preferences.set(firstRegion, forKey: "appleAccountStorefront")
+                            self.syncConfigStorefrontIfNeeded(firstRegion, reason: "账号登录地区")
+                        }
+                        self.connectionDetail = "本地下载服务已就绪" + (self.accountStorefront.map { " · \($0.uppercased()) 区" } ?? " · 组件齐全")
+                        return
+                    } else {
+                        // Service booted and responded with non-zero code (not logged in yet).
+                        self.wrapperStarting = false
+                        self.connectionDetail = "等待登录 Apple 账号"
+                        return
+                    }
+                }
+            }
+            self?.wrapperStarting = false
+            if self?.wrapperReady == false {
+                self?.connectionDetail = "服务按需启动；点击开始下载时自动重连"
+            }
+        }
+    }
+
+    private func syncConfigStorefrontIfNeeded(_ region: String, reason: String) {
+        let configURL = root.appendingPathComponent("config.yaml")
+        guard let config = try? String(contentsOf: configURL, encoding: .utf8),
+              let current = DownloadLoopGuard.configStorefront(from: config),
+              current != region else { return }
+        let updated = DownloadConfiguration.settingStorefront(region, in: config)
+        try? updated.write(to: configURL, atomically: true, encoding: .utf8)
+        try? updated.write(to: componentsRoot.appendingPathComponent("config.yaml"), atomically: true, encoding: .utf8)
+        log("地区同步：已按\(reason)将下载配置由 \(current) 区更新为 \(region) 区。")
     }
 
     /// The guest mounts the data disk as ext4 (see the guest init:
@@ -1313,8 +1401,9 @@ final class BridgeModel: ObservableObject {
                         }
                     }
                     if downloadJob == nil {
-                        let activeStorefront = (try? String(contentsOf: root.appendingPathComponent("config.yaml"), encoding: .utf8))
-                            .flatMap(DownloadLoopGuard.configStorefront(from:)) ?? "cn"
+                        let configuredStorefront = (try? String(contentsOf: root.appendingPathComponent("config.yaml"), encoding: .utf8))
+                            .flatMap(DownloadLoopGuard.configStorefront(from:))
+                        let activeStorefront = accountStorefront ?? configuredStorefront ?? "cn"
                         let result = try await AppleMusicCatalogClient(storefront: activeStorefront).match(export: export) { [weak self] current, total in
                             guard let self, self.generation == session else { return }
                             self.taskDetail = "正在匹配 · \(current) / \(total)"
@@ -1484,17 +1573,73 @@ convert-delete-bad-alac: false
 proxy: ""
 """
 
+    /// Preserves custom config.yaml (such as user-configured `proxy:` or `storefront:`)
+    /// from v8.6 folders when v9.x relocates the working root to `~/MusicBridge`.
+    @discardableResult
+    nonisolated static func migrateLegacyConfigIfNeeded(to targetRoot: URL, candidates: [URL]) -> URL? {
+        let fm = FileManager.default
+        let destination = targetRoot.appendingPathComponent("config.yaml")
+        guard !fm.fileExists(atPath: destination.path) else { return nil }
+        for candidate in candidates where candidate.standardizedFileURL != destination.standardizedFileURL {
+            guard fm.fileExists(atPath: candidate.path),
+                  let text = try? String(contentsOf: candidate, encoding: .utf8),
+                  text.contains("lite-server:"),
+                  text.contains("alac-save-folder:") else { continue }
+            do {
+                try fm.createDirectory(at: targetRoot, withIntermediateDirectories: true)
+                try text.write(to: destination, atomically: true, encoding: .utf8)
+                return candidate
+            } catch {
+                continue
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    nonisolated static func migrateLegacyConfigIfNeeded(to targetRoot: URL, bundleURL: URL) -> URL? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let bundleParent = bundleURL.deletingLastPathComponent()
+        let bundleRoot = bundleParent.deletingLastPathComponent()
+        var candidates: [URL] = [
+            bundleRoot.appendingPathComponent("config.yaml"),
+            bundleParent.appendingPathComponent("config.yaml")
+        ]
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            candidates.append(appSupport.appendingPathComponent("MusicBridge/config.yaml"))
+        }
+        candidates += [
+            home.appendingPathComponent("Downloads/config.yaml"),
+            home.appendingPathComponent("Downloads/stage/config.yaml"),
+            home.appendingPathComponent("Desktop/config.yaml")
+        ]
+        return migrateLegacyConfigIfNeeded(to: targetRoot, candidates: candidates)
+    }
+
     private func applyDownloadSettings() throws {
         let configURL = root.appendingPathComponent("config.yaml")
         if !FileManager.default.fileExists(atPath: configURL.path) {
-            try Self.defaultDownloaderConfig.write(to: configURL, atomically: true, encoding: .utf8)
-            log("已自动生成下载配置文件 config.yaml。")
+            if let migratedFrom = Self.migrateLegacyConfigIfNeeded(to: root, bundleURL: Bundle.main.bundleURL) {
+                log("已自动迁移旧版配置文件 config.yaml（来自 \(migratedFrom.deletingLastPathComponent().lastPathComponent)）。")
+            } else {
+                try Self.defaultDownloaderConfig.write(to: configURL, atomically: true, encoding: .utf8)
+                log("已自动生成下载配置文件 config.yaml。")
+            }
         }
-        let config = try String(contentsOf: configURL, encoding: .utf8)
+        var config = try String(contentsOf: configURL, encoding: .utf8)
+        if let accountStorefront, DownloadLoopGuard.configStorefront(from: config) != accountStorefront {
+            config = DownloadConfiguration.settingStorefront(accountStorefront, in: config)
+        }
         let withCover = DownloadConfiguration.settingCover(originalCover, in: config)
         // amdl embeds synced lyrics itself when embed-lrc is on; pin it so a
         // hand-edited config cannot silently turn lyric embedding off.
-        try DownloadConfiguration.settingEmbedLyrics(true, in: withCover).write(to: configURL, atomically: true, encoding: .utf8)
+        let finalConfig = DownloadConfiguration.settingEmbedLyrics(true, in: withCover)
+        try finalConfig.write(to: configURL, atomically: true, encoding: .utf8)
+        if usesSystemDeviceProvider {
+            try? FileManager.default.createDirectory(at: componentsRoot, withIntermediateDirectories: true)
+            try? finalConfig.write(to: componentsRoot.appendingPathComponent("config.yaml"), atomically: true, encoding: .utf8)
+        }
     }
 
     private func receive(_ line: String) {
@@ -3114,7 +3259,7 @@ proxy: ""
         deviceScanToken = UUID(); deviceScan?.cancel()
         localStateRestore?.cancel()
         localStateRestoreToken = UUID()
-        workflow?.cancel(); runner.stop(); appleLoginPoll?.cancel()
+        workflow?.cancel(); runner.stop(); appleLoginPoll?.cancel(); wrapperWarmupTask?.cancel()
         progressMonitor?.cancel()
         observations.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         observations.removeAll()

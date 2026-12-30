@@ -144,7 +144,7 @@ final class DownloaderRunner: NSObject {
 
     private func waitForWrapper(orStartAt launcherPath: String?,
                                 wrapperURL: URL,
-                                attempts: Int = 30,
+                                attempts: Int = 45,
                                 then action: @escaping () -> Void,
                                 failure: @escaping (Error) -> Void) {
         checkWrapper(wrapperURL: wrapperURL) { [weak self] result in

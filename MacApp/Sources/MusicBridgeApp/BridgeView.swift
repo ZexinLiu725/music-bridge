@@ -183,7 +183,12 @@ struct BridgeView: View {
                             QueuePageView(
                                 model: model,
                                 onGoHome: { switchPage(.home) },
-                                onGoImport: { switchPage(.importMusic) }
+                                onGoImport: { switchPage(.importMusic) },
+                                onOpenSettings: { section in
+                                    settingsSection = section
+                                    if section == .logs { model.logsExpanded = true }
+                                    switchPage(.settings)
+                                }
                             )
                         case .library:
                             LocalLibraryPageView(
@@ -315,24 +320,30 @@ struct BridgeView: View {
 
     private var sidebarServiceCapsule: some View {
         let ready = model.wrapperReady
+        let starting = model.wrapperStarting
+        let seenReady = model.appleServiceSeenReady
         let missing = model.componentsMissing
-        let tint: Color = model.busy || model.importing || model.provisioning
+        let tint: Color = model.busy || model.importing || model.provisioning || starting
             ? Paint.blue
-            : (missing ? Paint.red : (ready ? Paint.green : Paint.amber))
+            : (missing ? Paint.red : (ready ? Paint.green : (seenReady ? Paint.blue : Paint.amber)))
         let primaryLabel: String = {
             if model.provisioning { return "下载组件 · \(Int(model.provisionProgress * 100))%" }
             if model.busy { return "下载中 · \(Int(model.percent))%" }
             if model.importing { return "写入 iPod 中" }
             if missing { return "缺少运行组件" }
-            return ready ? "本机服务" : "待登录 Apple"
+            if ready { return "本机服务" }
+            if starting { return "正在唤醒服务…" }
+            return seenReady ? "本机服务" : "待登录 Apple"
         }()
         let secondaryLabel: String = {
             if model.provisioning { return "支持断点续传" }
             if model.busy { return model.phase }
             if model.importing { return "请勿断开设备" }
             if missing { return "点击一键补齐" }
+            if starting { return "后台预热中" }
             if let nick = model.neteaseNickname { return ready ? "在线 · \(nick)" : "网易云已连" }
-            return ready ? "在线" : "点击配置"
+            if ready { return model.accountStorefront.map { "在线 · \($0.uppercased()) 区" } ?? "在线" }
+            return seenReady ? "按需自动启动" : "点击配置"
         }()
 
         return Button {
@@ -344,7 +355,7 @@ struct BridgeView: View {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(tint.opacity(0.14))
                         .frame(width: 28, height: 28)
-                    Image(systemName: missing ? "arrow.down.circle" : (ready ? "desktopcomputer" : "person.crop.circle"))
+                    Image(systemName: missing ? "arrow.down.circle" : ((ready || starting || seenReady) ? "desktopcomputer" : "person.crop.circle"))
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(tint)
                 }
@@ -656,11 +667,11 @@ struct BridgeView: View {
     private var bentoStatusGrid: some View {
         HStack(spacing: 14) {
             bentoCard(
-                icon: model.componentsMissing ? "shippingbox" : (model.wrapperReady ? "checkmark.circle.fill" : "person.crop.circle"),
-                tint: model.componentsMissing ? Paint.red : (model.wrapperReady ? Paint.green : Paint.amber),
+                icon: model.componentsMissing ? "shippingbox" : (model.wrapperReady ? "checkmark.circle.fill" : ((model.wrapperStarting || model.appleServiceSeenReady) ? "bolt.horizontal.circle" : "person.crop.circle")),
+                tint: model.componentsMissing ? Paint.red : (model.wrapperReady ? Paint.green : ((model.wrapperStarting || model.appleServiceSeenReady) ? Paint.blue : Paint.amber)),
                 label: "下载服务",
-                headline: model.componentsMissing ? "缺少组件" : (model.wrapperReady ? "已就绪" : "待登录"),
-                detail: model.neteaseNickname ?? (model.componentsMissing ? "需下载组件包" : "点击配置账号")
+                headline: model.componentsMissing ? "缺少组件" : (model.wrapperReady ? "已就绪" : (model.wrapperStarting ? "正在唤醒" : (model.appleServiceSeenReady ? "待机就绪" : "待登录"))),
+                detail: model.neteaseNickname ?? (model.componentsMissing ? "需下载组件包" : (model.wrapperReady ? (model.accountStorefront.map { "\($0.uppercased()) 区账号在线" } ?? "本地服务在线") : (model.wrapperStarting ? "后台预热约 15 秒" : (model.appleServiceSeenReady ? "开始下载时自动唤醒" : "点击配置账号"))))
             ) {
                 settingsSection = model.componentsMissing ? .components : .appleAccount
                 switchPage(.settings)

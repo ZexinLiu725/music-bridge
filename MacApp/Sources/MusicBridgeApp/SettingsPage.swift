@@ -189,8 +189,8 @@ struct SettingsPage: View {
                         : model.connectionDetail
                 ) {
                     MBStatusPill(
-                        text: model.wrapperReady ? "已就绪" : "未登录",
-                        tone: model.wrapperReady ? .success : .warning
+                        text: model.wrapperReady ? "已就绪" : (model.wrapperStarting ? "启动中…" : (model.appleServiceSeenReady ? "待机就绪" : "未登录")),
+                        tone: model.wrapperReady ? .success : ((model.wrapperStarting || model.appleServiceSeenReady) ? .active : .warning)
                     )
                 }
 
