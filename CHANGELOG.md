@@ -1,5 +1,13 @@
 # 更新日志 / Changelog
 
+## [9.8] — 2026-12-31
+
+### 修复 / Fixed
+- iPod 缺旧式 SysInfo 型号标识时原生导入不再把所有无损曲目判为转码拦截：预览前自动补齐型号标识（先备份原文件，不动曲库与音频），ALAC 恢复直拷。
+  Native import no longer blocks all lossless tracks when the iPod lacks the legacy SysInfo model file: the model identifier is restored automatically before preview (original backed up, library and audio untouched), so ALAC copies directly again.
+- 本地文件夹导入前置格式预检：选完文件夹即标明哪些曲目直拷、哪些需无损转换、哪些不支持，不再等预览才整批失败。
+  Local folder import now pre-checks formats up front: direct-copy, lossless-convert and unsupported tracks are labelled before preview instead of failing the whole batch.
+
 ## [9.7] — 2026-12-31
 
 ### 修复 / Fixed

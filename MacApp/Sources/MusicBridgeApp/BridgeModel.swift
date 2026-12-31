@@ -182,6 +182,15 @@ enum FolderImportPresentation: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+struct FolderFormatPreflight: Equatable, Sendable {
+    let directCount: Int
+    let sameSpecConvertCount: Int
+    let highResDeferredCount: Int
+    let unsupportedCount: Int
+    let unsupportedSamples: [String]
+    let targetSummary: String
+}
+
 @MainActor
 final class BridgeModel: ObservableObject {
     @Published var source = ""
@@ -212,6 +221,8 @@ final class BridgeModel: ObservableObject {
     @Published private(set) var selectedFolderURL: URL?
     @Published private(set) var selectedFolderTrackCount = 0
     @Published private(set) var selectedFolderBytes: Int64 = 0
+    @Published private(set) var selectedFolderPreflight: FolderFormatPreflight?
+    @Published private(set) var selectedFolderPreflighting = false
     @Published var folderPresentation: FolderImportPresentation = .coverFlowAlbum
     @Published var coverFlowAlbumName = ""
     @Published private(set) var coverFlowCustomCoverURL: URL?
@@ -2583,7 +2594,10 @@ proxy: ""
         coverFlowPreviewImage = nil
         selectedFolderTrackCount = 0
         selectedFolderBytes = 0
+        selectedFolderPreflight = nil
+        selectedFolderPreflighting = true
         let targetURL = url
+        let activeProfile = device?.identity.importProfile ?? IPodKnowledge.defaultImportProfile
         Task.detached(priority: .utility) {
             let scanned = Self.scanAudioFiles(in: targetURL)
             let totalBytes = scanned.reduce(Int64(0)) { sum, item in
@@ -2599,7 +2613,47 @@ proxy: ""
                     self.coverFlowPreviewImage = NSImage(data: data)
                 }
             }
+            let preflight = Self.preflightFolderFormats(scanned, profile: activeProfile)
+            await MainActor.run { [weak self] in
+                guard let self, self.selectedFolderURL == targetURL else { return }
+                self.selectedFolderPreflight = preflight
+                self.selectedFolderPreflighting = false
+            }
         }
+    }
+
+    nonisolated static func preflightFolderFormats(_ files: [URL], profile: IPodProfile) -> FolderFormatPreflight? {
+        guard !files.isEmpty else { return nil }
+        var direct = 0, sameSpec = 0, highRes = 0, unsupported = 0
+        var samples: [String] = []
+        let maxRate = profile.losslessSpecifications.map(\.rate).max() ?? 44100
+        let targetSummary = maxRate >= 48000 ? "ALAC 16bit / 44.1–48kHz" : "ALAC 16bit / 44.1kHz"
+        for url in files {
+            let ext = url.pathExtension.lowercased()
+            let spec: NativeAudioSpec? = (try? NativeAudioTools.nativeProbe(url)) ?? (try? NativeAudioTools.probe(url))
+            guard let spec else {
+                unsupported += 1
+                if samples.count < 3 { samples.append("\(url.lastPathComponent)（无法读取音频规格）") }
+                continue
+            }
+            let (disposition, reason, _) = NativeAudioPlanner.decision(spec: spec, extension: ext, profile: profile)
+            switch disposition {
+            case .direct: direct += 1
+            case .sameSpecALAC: sameSpec += 1
+            case .deferred: highRes += 1
+            case .unresolved:
+                unsupported += 1
+                if samples.count < 3 { samples.append("\(url.lastPathComponent)（\(reason)）") }
+            }
+        }
+        return FolderFormatPreflight(
+            directCount: direct,
+            sameSpecConvertCount: sameSpec,
+            highResDeferredCount: highRes,
+            unsupportedCount: unsupported,
+            unsupportedSamples: samples,
+            targetSummary: targetSummary
+        )
     }
 
     func chooseCoverFlowCover() {
@@ -2637,6 +2691,8 @@ proxy: ""
         coverFlowPreviewImage = nil
         selectedFolderTrackCount = 0
         selectedFolderBytes = 0
+        selectedFolderPreflight = nil
+        selectedFolderPreflighting = false
     }
 
     /// Rejects empty / init-only fMP4 shell files (e.g. 754-byte 0-second m4a)
@@ -2853,19 +2909,34 @@ proxy: ""
                     guard !shutDown, generation == session else { return }
                     importing = false
                     refreshDevice()
-                    guard device?.matchesImportTarget(target) == true else { throw NativeImportError.libraryChanged }
+                    guard device?.matchesImportTarget(plan.device) == true else { throw NativeImportError.libraryChanged }
                     nativeTask = NativeImportTask(plan: plan)
                     queue = nativeTask?.total; phase = "等待确认原生导入"
                     taskTitle = "预计新增 \(plan.summary.additions) 首 · 已有 \(plan.summary.existing) 首"
-                    taskDetail = "预览已完成，尚未写入设备"
+                    let sameSpecConverted = plan.assessment?.sameSpecCount ?? 0
+                    if sameSpecConverted > 0 {
+                        taskDetail = "预览已完成，尚未写入设备（其中 \(sameSpecConverted) 首无损已在临时副本中无损封装为 ALAC，原文件未改动）"
+                        log("文件夹原生预览：\(sameSpecConverted) 首 FLAC/无损已在临时隔离副本中无损转换为 ALAC（不动电脑原文件）。")
+                    } else {
+                        taskDetail = "预览已完成，尚未写入设备"
+                    }
+                    if plan.sysInfoRepaired {
+                        log("已按当前机型配置补齐设备 SysInfo 型号标识，原生引擎已启用 ALAC 无损直拷与封面支持。")
+                    }
                     if plan.skippedExisting > 0 {
                         let sample = plan.skippedExistingTracks.prefix(3).joined(separator: "、")
                         let suffix = plan.skippedExistingTracks.count > 3 ? " 等" : ""
                         log("文件夹原生预览增量去重：跳过设备已有 \(plan.skippedExisting) 首（不修改旧歌元数据）：\(sample)\(suffix)")
                     }
                     if plan.sourceCount == 0 {
-                        phase = "没有首轮兼容歌曲，等待选择"
-                        nativeReview = NativeConversionReview(plan: plan, imported: 0, existing: 0)
+                        if let blocked = plan.assessment?.blocked, !blocked.isEmpty, plan.assessment?.pending.isEmpty == true {
+                            let sample = blocked.prefix(3).map { "\($0.url.lastPathComponent)（\($0.reason)）" }.joined(separator: "；")
+                            let suffix = blocked.count > 3 ? " 等共 \(blocked.count) 首" : ""
+                            fail("文件夹原生导入预览未完成", "所选曲目暂不支持原生直拷：\(sample)\(suffix)。建议先转换为 16bit / 44.1–48kHz ALAC (.m4a) 或 MP3 后再导入，或改用 Rockbox 模式。")
+                        } else {
+                            phase = "没有首轮兼容歌曲，等待选择"
+                            nativeReview = NativeConversionReview(plan: plan, imported: 0, existing: 0)
+                        }
                     } else {
                         nativePlan = plan
                     }
@@ -3146,19 +3217,34 @@ proxy: ""
                 guard !shutDown, generation == session else { return }
                 importing = false
                 refreshDevice()
-                guard device?.matchesImportTarget(target) == true else { throw NativeImportError.libraryChanged }
+                guard device?.matchesImportTarget(plan.device) == true else { throw NativeImportError.libraryChanged }
                 nativeTask = NativeImportTask(plan: plan)
                 queue = nativeTask?.total; phase = "等待确认原生导入"
                 taskTitle = "预计新增 \(plan.summary.additions) 首 · 已有 \(plan.summary.existing) 首"
-                taskDetail = "预览已完成，尚未写入设备"
+                let sameSpecConverted = plan.assessment?.sameSpecCount ?? 0
+                if sameSpecConverted > 0 {
+                    taskDetail = "预览已完成，尚未写入设备（其中 \(sameSpecConverted) 首无损已在临时副本中无损封装为 ALAC，原文件未改动）"
+                    log("原生预览：\(sameSpecConverted) 首 FLAC/无损已在临时隔离副本中无损转换为 ALAC（不动电脑原文件）。")
+                } else {
+                    taskDetail = "预览已完成，尚未写入设备"
+                }
+                if plan.sysInfoRepaired {
+                    log("已按当前机型配置补齐设备 SysInfo 型号标识，原生引擎已启用 ALAC 无损直拷与封面支持。")
+                }
                 if plan.skippedExisting > 0 {
                     let sample = plan.skippedExistingTracks.prefix(3).joined(separator: "、")
                     let suffix = plan.skippedExistingTracks.count > 3 ? " 等" : ""
                     log("原生预览增量去重：跳过设备已有 \(plan.skippedExisting) 首（不修改旧歌元数据）：\(sample)\(suffix)")
                 }
                 if plan.sourceCount == 0 {
-                    phase = "没有首轮兼容歌曲，等待选择"
-                    nativeReview = NativeConversionReview(plan: plan, imported: 0, existing: 0)
+                    if let blocked = plan.assessment?.blocked, !blocked.isEmpty, plan.assessment?.pending.isEmpty == true {
+                        let sample = blocked.prefix(3).map { "\($0.url.lastPathComponent)（\($0.reason)）" }.joined(separator: "；")
+                        let suffix = blocked.count > 3 ? " 等共 \(blocked.count) 首" : ""
+                        fail("原生导入预览未完成", "所选曲目暂不支持原生直拷：\(sample)\(suffix)。建议先转换为 16bit / 44.1–48kHz ALAC (.m4a) 或 MP3 后再导入，或改用 Rockbox 模式。")
+                    } else {
+                        phase = "没有首轮兼容歌曲，等待选择"
+                        nativeReview = NativeConversionReview(plan: plan, imported: 0, existing: 0)
+                    }
                 } else { nativePlan = plan }
             } catch {
                 guard !shutDown, generation == session else { return }

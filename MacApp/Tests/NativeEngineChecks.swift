@@ -253,6 +253,87 @@ enum NativeEngineChecks {
         let untouchedExisting = finalTracks.first { ($0["title"] as? String) == "直接复制" }
         precondition(untouchedExisting != nil && (untouchedExisting?["genre"] as? String) == nil)
         print("PASS: incremental dedup skips existing track with metadata diff without modifying iPod database and adds new tracks")
+
+        // v9.8 regression: 3 folder scenarios (FLAC folder on SysInfo-less Classic 3G, 96kHz ALAC folder, normal 44.1kHz ALAC folder)
+        let classicVol = base.appendingPathComponent("classic3g-nosysinfo")
+        try manager.createDirectory(at: classicVol.appendingPathComponent("iPod_Control/Device"), withIntermediateDirectories: true)
+        let classicInitCfg = base.appendingPathComponent("classic-init.toml")
+        try NativeIPodImporter.configuration(source: stage).write(to: classicInitCfg, atomically: true, encoding: .utf8)
+        let classicInit = try invoke(engine, ["--config", classicInitCfg.path, "--device", classicVol.path, "--json", "--no-color", "--no-tips", "device", "init"])
+        precondition(classicInit.0 == 0)
+        // Deliberately remove SysInfo and place only SysInfoExtended (with FireWireGUID),
+        // reproducing a macOS Finder-restored Classic 3G where podkit reports generation="unknown":
+        try? manager.removeItem(at: classicVol.appendingPathComponent("iPod_Control/Device/SysInfo"))
+        let extendedPlist: [String: Any] = ["FireWireGUID": "000A27001A2B3C4D"]
+        let extendedData = try PropertyListSerialization.data(fromPropertyList: extendedPlist, format: .xml, options: 0)
+        try extendedData.write(to: classicVol.appendingPathComponent("iPod_Control/Device/SysInfoExtended"))
+        var classicFixture = IPodDevice(name: "Classic3G", rootURL: classicVol, musicURL: classicVol.appendingPathComponent("Music"),
+                                        writeState: .writable, isRockbox: false, hasNativeDatabase: true,
+                                        identity: IPodKnowledge.read(at: classicVol))
+        let classicService = NativeIPodImporter(root: repo, mountValidator: { device in
+            guard device.rootURL == classicVol else { throw NativeImportError.invalidDevice }
+        })
+        let classicProfile = classicFixture.identity.importProfile!
+
+        // Scenario 1: FLAC 16bit/44.1kHz folder on SysInfo-less iPod classic 3G
+        let flacFolder = base.appendingPathComponent("folder-flac")
+        try manager.createDirectory(at: flacFolder, withIntermediateDirectories: true)
+        let flacFile = flacFolder.appendingPathComponent("时间的味道.flac")
+        let genFlac = try invoke(ffmpegBinary,
+            ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=c=pink:r=44100:d=0.2", "-ac", "2", "-c:a", "flac", "-sample_fmt", "s16",
+             "-metadata", "title=时间的味道", "-metadata", "artist=林志炫", "-metadata", "album=测试专辑", flacFile.path])
+        precondition(genFlac.0 == 0)
+        let flacBefore = try Data(contentsOf: flacFile)
+        let flacPreflight = BridgeModel.preflightFolderFormats([flacFile], profile: classicProfile)
+        precondition(flacPreflight?.sameSpecConvertCount == 1 && flacPreflight?.directCount == 0 && flacPreflight?.unsupportedCount == 0)
+        let flacPlan = try classicService.prepare(files: [(flacFile, flacFolder)], device: classicFixture, missing: 0) { _ in }
+        defer { try? manager.removeItem(at: flacPlan.workspace) }
+        precondition(flacPlan.sysInfoRepaired == true && flacPlan.summary == NativePlanSummary(additions: 1, existing: 0, conversions: 0))
+        let flacResult = try classicService.execute(flacPlan) { _ in }
+        precondition(flacResult.completed == 1 && flacResult.backup != nil)
+        let flacAfter = try Data(contentsOf: flacFile)
+        precondition(flacAfter == flacBefore)
+        // Refresh fixture identity after SysInfo repair (just like BridgeModel.refreshDevice())
+        classicFixture.identity = IPodKnowledge.read(at: classicVol)
+
+        // Scenario 2: 96kHz / 24bit ALAC folder -> deferred to ALAC 16bit / 48kHz, then converted & imported copy-only
+        let hiresFolder = base.appendingPathComponent("folder-96k-alac")
+        try manager.createDirectory(at: hiresFolder, withIntermediateDirectories: true)
+        let hiresAlac = hiresFolder.appendingPathComponent("如果不是因为你.m4a")
+        let genHiresAlac = try invoke(ffmpegBinary,
+            ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=96000", "-t", "0.2", "-ac", "2", "-c:a", "alac", "-sample_fmt", "s32p",
+             "-metadata", "title=如果不是因为你", "-metadata", "artist=林志炫", "-metadata", "album=测试专辑", hiresAlac.path])
+        precondition(genHiresAlac.0 == 0)
+        let hiresBefore = try Data(contentsOf: hiresAlac)
+        let hiresPreflight = BridgeModel.preflightFolderFormats([hiresAlac], profile: classicProfile)
+        precondition(hiresPreflight?.highResDeferredCount == 1 && hiresPreflight?.directCount == 0)
+        let hiresAssess = try NativeAudioPlanner().assess([(hiresAlac, hiresFolder)], device: classicFixture) { _ in }
+        precondition(hiresAssess.ready.isEmpty && hiresAssess.pending.count == 1 && hiresAssess.pending[0].target == NativeAudioSpec(codec: "alac", bits: 16, rate: 48000, channels: 2))
+        let hiresConverted = base.appendingPathComponent("folder-96k-converted/如果不是因为你.m4a")
+        _ = try NativeAudioTools.convert(hiresAssess.pending[0], to: hiresConverted, target: hiresAssess.pending[0].target!)
+        let hiresPlan = try classicService.prepare(files: [(hiresConverted, hiresConverted.deletingLastPathComponent())], device: classicFixture, missing: 0) { _ in }
+        defer { try? manager.removeItem(at: hiresPlan.workspace) }
+        precondition(hiresPlan.summary == NativePlanSummary(additions: 1, existing: 0, conversions: 0))
+        let hiresResult = try classicService.execute(hiresPlan) { _ in }
+        let hiresAfter = try Data(contentsOf: hiresAlac)
+        precondition(hiresResult.completed == 1 && hiresAfter == hiresBefore)
+
+        // Scenario 3: Normal 44.1kHz / 16bit ALAC folder -> direct copy-only, zero conversion
+        let alac44Folder = base.appendingPathComponent("folder-44k-alac")
+        try manager.createDirectory(at: alac44Folder, withIntermediateDirectories: true)
+        let alac44File = alac44Folder.appendingPathComponent("只为你唱.m4a")
+        let genAlac44 = try invoke(ffmpegBinary,
+            ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=c=pink:r=44100:d=0.2", "-ac", "2", "-c:a", "alac", "-sample_fmt", "s16p",
+             "-metadata", "title=只为你唱", "-metadata", "artist=林志炫", "-metadata", "album=测试专辑", alac44File.path])
+        precondition(genAlac44.0 == 0)
+        let alac44Preflight = BridgeModel.preflightFolderFormats([alac44File], profile: classicProfile)
+        precondition(alac44Preflight?.directCount == 1 && alac44Preflight?.sameSpecConvertCount == 0 && alac44Preflight?.highResDeferredCount == 0)
+        let alac44Plan = try classicService.prepare(files: [(alac44File, alac44Folder)], device: classicFixture, missing: 0) { _ in }
+        defer { try? manager.removeItem(at: alac44Plan.workspace) }
+        precondition(alac44Plan.summary == NativePlanSummary(additions: 1, existing: 0, conversions: 0) && alac44Plan.assessment?.sameSpecCount == 0)
+        let alac44Result = try classicService.execute(alac44Plan) { _ in }
+        precondition(alac44Result.completed == 1)
+        print("PASS: v9.8 folder preflight & lossless import (FLAC on SysInfo-less Classic 3G, 96kHz ALAC -> 48kHz ALAC, 44.1kHz ALAC direct copy)")
         print("PASS: strict ALAC PCM equality; high-resolution deferral; \(NativeAudioTools.resamplerName) + 16-bit conversion; engine copy-only plan; readback/repeat; originals preserved")
         print("PASS: production importer with isolated mount validator; ready/deferred split; no-op first stage; second-stage database backup/write/readback")
     }

@@ -1062,26 +1062,65 @@ struct BridgeView: View {
                         } else {
                             VStack(alignment: .leading, spacing: 11) {
                                 if let folder = model.selectedFolderURL {
-                                    HStack(spacing: 10) {
-                                        Image(systemName: "folder.fill")
-                                            .font(.system(size: 14))
-                                            .foregroundStyle(Paint.blue)
-                                        VStack(alignment: .leading, spacing: 1.5) {
-                                            Text(folder.lastPathComponent)
-                                                .font(.system(size: 12.5, weight: .semibold))
-                                                .lineLimit(1)
-                                            Text("\(model.selectedFolderTrackCount) 首 · \(ByteCountFormatter.string(fromByteCount: model.selectedFolderBytes, countStyle: .file))")
-                                                .font(.system(size: 11))
-                                                .monospacedDigit()
-                                                .foregroundStyle(Paint.secondary)
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "folder.fill")
+                                                .font(.system(size: 14))
+                                                .foregroundStyle(Paint.blue)
+                                            VStack(alignment: .leading, spacing: 1.5) {
+                                                Text(folder.lastPathComponent)
+                                                    .font(.system(size: 12.5, weight: .semibold))
+                                                    .lineLimit(1)
+                                                Text("\(model.selectedFolderTrackCount) 首 · \(ByteCountFormatter.string(fromByteCount: model.selectedFolderBytes, countStyle: .file))")
+                                                    .font(.system(size: 11))
+                                                    .monospacedDigit()
+                                                    .foregroundStyle(Paint.secondary)
+                                            }
+                                            Spacer(minLength: 6)
+                                            Button("更换") { model.chooseImportFolder() }
+                                                .buttonStyle(MBSecondaryButtonStyle(height: 26, horizontalPadding: 9))
+                                                .disabled(model.busy || model.importing)
+                                            Button("清除") { model.clearImportFolder() }
+                                                .buttonStyle(MBSecondaryButtonStyle(height: 26, horizontalPadding: 9))
+                                                .disabled(model.busy || model.importing)
                                         }
-                                        Spacer(minLength: 6)
-                                        Button("更换") { model.chooseImportFolder() }
-                                            .buttonStyle(MBSecondaryButtonStyle(height: 26, horizontalPadding: 9))
-                                            .disabled(model.busy || model.importing)
-                                        Button("清除") { model.clearImportFolder() }
-                                            .buttonStyle(MBSecondaryButtonStyle(height: 26, horizontalPadding: 9))
-                                            .disabled(model.busy || model.importing)
+                                        if model.selectedFolderPreflighting {
+                                            Text("正在预检音频规格…")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(Paint.secondary)
+                                        } else if let preflight = model.selectedFolderPreflight {
+                                            VStack(alignment: .leading, spacing: 2.5) {
+                                                if preflight.sameSpecConvertCount == 0 && preflight.highResDeferredCount == 0 && preflight.unsupportedCount == 0 {
+                                                    Text("格式预检通过：全部 \(preflight.directCount) 首可直接原样导入（\(preflight.targetSummary) / MP3 / AAC）。")
+                                                        .font(.system(size: 11))
+                                                        .foregroundStyle(Paint.green)
+                                                } else {
+                                                    if preflight.sameSpecConvertCount > 0 {
+                                                        Text("· \(preflight.sameSpecConvertCount) 首无损（如 FLAC）将在临时副本中无损封装为 ALAC（不动电脑原文件）")
+                                                            .font(.system(size: 11))
+                                                            .foregroundStyle(Paint.blue)
+                                                    }
+                                                    if preflight.highResDeferredCount > 0 {
+                                                        Text("· \(preflight.highResDeferredCount) 首高规格无损（>16bit 或 >48kHz），预览后可一键转为 \(preflight.targetSummary)（不动原文件）")
+                                                            .font(.system(size: 11))
+                                                            .foregroundStyle(Paint.amber)
+                                                    }
+                                                    if preflight.unsupportedCount > 0 {
+                                                        let sample = preflight.unsupportedSamples.joined(separator: "；")
+                                                        Text("· \(preflight.unsupportedCount) 首暂不支持原生直拷（\(sample)），建议先转为 ALAC 或改用 Rockbox")
+                                                            .font(.system(size: 11))
+                                                            .foregroundStyle(Paint.red)
+                                                            .fixedSize(horizontal: false, vertical: true)
+                                                    }
+                                                    if preflight.directCount > 0 {
+                                                        Text("· 另有 \(preflight.directCount) 首可直接原样导入")
+                                                            .font(.system(size: 11))
+                                                            .foregroundStyle(Paint.secondary)
+                                                    }
+                                                }
+                                            }
+                                            .padding(.top, 2)
+                                        }
                                     }
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 9)

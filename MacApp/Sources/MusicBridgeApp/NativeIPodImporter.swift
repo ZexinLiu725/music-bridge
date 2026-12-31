@@ -34,6 +34,7 @@ struct NativeImportPlan: Identifiable, Sendable {
     var stagedCount: Int? = nil
     var skippedExisting: Int = 0
     var skippedExistingTracks: [String] = []
+    var sysInfoRepaired: Bool = false
     var backupURL: URL { workspace.appendingPathComponent("database-backup") }
 }
 
@@ -173,14 +174,17 @@ struct NativeIPodImporter: Sendable {
         }
         let config = workspace.appendingPathComponent("config.toml")
         try Self.configuration(source: source).write(to: config, atomically: true, encoding: .utf8)
-        let stamps = try databaseSnapshot(device)
+        let (activeDevice, sysInfoRepaired) = try ensureSysInfoForEngine(
+            engine: engine, config: config, device: device, workspace: workspace, progress: progress
+        )
+        let stamps = try databaseSnapshot(activeDevice)
         progress("正在读取原生数据库并生成导入预览")
         var summary = NativePlanSummary(additions: 0, existing: 0, conversions: 0)
         var skippedExisting = 0
         var skippedExistingTracks: [String] = []
         var remainingStagedCount = stagedEntries.count
         if !stagedEntries.isEmpty {
-            let preview = try run(engine, arguments: Self.arguments(config: config, device: device, dryRun: true), timeout: 1800, device: device)
+            let preview = try run(engine, arguments: Self.arguments(config: config, device: activeDevice, dryRun: true), timeout: 1800, device: activeDevice)
             guard preview.status == 0 else {
                 let errText = (String(data: preview.stderr, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let outText = (String(data: preview.data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -196,7 +200,7 @@ struct NativeIPodImporter: Sendable {
             // skipping it. In additive-only mode, exclude those already-on-device staged copies
             // and re-verify a strictly copy-only plan so new tracks import without modifying old ones.
             if let updateLabels = Self.extractExistingMetadataUpdateLabels(preview.data), !updateLabels.isEmpty {
-                let deviceTrackKeys = readExistingTrackKeys(engine: engine, config: config, device: device)
+                let deviceTrackKeys = readExistingTrackKeys(engine: engine, config: config, device: activeDevice)
                 var removedFolders: [URL] = []
                 for entry in stagedEntries {
                     let tags = Self.readTrackTags(entry.file)
@@ -224,7 +228,7 @@ struct NativeIPodImporter: Sendable {
                         summary = NativePlanSummary(additions: 0, existing: skippedExisting, conversions: 0)
                     } else {
                         progress("已跳过 \(skippedExisting) 首设备已有曲目，正在重新确认纯新增计划")
-                        let retry = try run(engine, arguments: Self.arguments(config: config, device: device, dryRun: true), timeout: 1800, device: device)
+                        let retry = try run(engine, arguments: Self.arguments(config: config, device: activeDevice, dryRun: true), timeout: 1800, device: activeDevice)
                         guard retry.status == 0 else {
                             let errText = (String(data: retry.stderr, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                             let outText = (String(data: retry.data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -245,12 +249,13 @@ struct NativeIPodImporter: Sendable {
                 summary = try Self.parsePlan(preview.data, sourceCount: stagedEntries.count)
             }
         }
-        try validate(device)
-        guard try databaseSnapshot(device) == stamps else { throw NativeImportError.libraryChanged }
-        return NativeImportPlan(id: id, device: device, engine: engine, workspace: workspace,
+        try validate(activeDevice)
+        guard try databaseSnapshot(activeDevice) == stamps else { throw NativeImportError.libraryChanged }
+        return NativeImportPlan(id: id, device: activeDevice, engine: engine, workspace: workspace,
                                 sourceCount: assessment.ready.count, missing: missing, summary: summary,
                                 databaseFiles: stamps, stagedFiles: try snapshot(source), assessment: assessment, playlist: playlist,
-                                stagedCount: remainingStagedCount, skippedExisting: skippedExisting, skippedExistingTracks: skippedExistingTracks)
+                                stagedCount: remainingStagedCount, skippedExisting: skippedExisting,
+                                skippedExistingTracks: skippedExistingTracks, sysInfoRepaired: sysInfoRepaired)
     }
 
     func execute(_ plan: NativeImportPlan, progress: @Sendable (String) -> Void) throws -> NativeImportResult {
@@ -332,6 +337,99 @@ struct NativeIPodImporter: Sendable {
             throw NativeImportError.engineFailed
         }
         return tracks.count
+    }
+
+    /// podkit 0.6.0 (libgpod) only detects iPod generation from iPod_Control/Device/SysInfo.
+    /// Finder/iTunes on macOS often creates SysInfoExtended without SysInfo, causing podkit to
+    /// report generation="unknown" -> deviceSupportsAlac=false and force lossy AAC transcoding
+    /// on every ALAC track. When podkit sees unknown generation on a supported iPod profile,
+    /// safely back up any existing SysInfo and write ModelNumStr so podkit direct-copies ALAC
+    /// and enables artwork support. Never touches iTunesDB or user audio files.
+    private func ensureSysInfoForEngine(
+        engine: URL,
+        config: URL,
+        device: IPodDevice,
+        workspace: URL,
+        progress: @Sendable (String) -> Void
+    ) throws -> (device: IPodDevice, repaired: Bool) {
+        guard let profile = device.identity.importProfile, profile.nativeWriterSupported else {
+            return (device, false)
+        }
+        guard let info = try? run(engine, arguments: ["--config", config.path,
+            "--device", device.rootURL.path, "--json", "--no-color", "--no-tips", "device", "info"],
+            timeout: 30, device: device),
+              info.status == 0,
+              let json = try? JSONSerialization.jsonObject(with: info.data) as? [String: Any],
+              let status = json["status"] as? [String: Any],
+              let model = status["model"] as? [String: Any],
+              let generation = model["generation"] as? String,
+              generation.lowercased() == "unknown" else {
+            return (device, false)
+        }
+        guard let code4 = device.identity.modelCode ?? profile.modelCodes.last else {
+            return (device, false)
+        }
+        let deviceDir = device.rootURL.appendingPathComponent("iPod_Control/Device", isDirectory: true)
+        let sysInfoURL = deviceDir.appendingPathComponent("SysInfo")
+        try FileManager.default.createDirectory(at: deviceDir, withIntermediateDirectories: true)
+        var existingLines: [String] = []
+        if FileManager.default.fileExists(atPath: sysInfoURL.path) {
+            let backupDir = workspace.appendingPathComponent("sysinfo-backup", isDirectory: true)
+            try FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
+            try? FileManager.default.copyItem(at: sysInfoURL, to: backupDir.appendingPathComponent("SysInfo"))
+            if let text = try? String(contentsOf: sysInfoURL, encoding: .utf8) {
+                existingLines = text.components(separatedBy: .newlines).filter { line in
+                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    return !trimmed.isEmpty && !trimmed.lowercased().hasPrefix("modelnumstr:")
+                }
+            }
+        }
+        progress("正在按当前机型（\(profile.name)）补齐设备 SysInfo 型号标识")
+        existingLines.insert("ModelNumStr: M\(code4)", at: 0)
+        let hasFirewireGuid = existingLines.contains { $0.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("firewireguid:") }
+        if !hasFirewireGuid {
+            var guid: String? = nil
+            let extendedURL = deviceDir.appendingPathComponent("SysInfoExtended")
+            if let data = try? Data(contentsOf: extendedURL),
+               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+               let rawGuid = (plist["FireWireGUID"] as? String) ?? (plist["FirewireGuid"] as? String) {
+                let cleaned = rawGuid.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "0x", with: "", options: .caseInsensitive)
+                if cleaned.range(of: "^[A-Fa-f0-9]{16}$", options: .regularExpression) != nil {
+                    guid = cleaned
+                }
+            }
+            if guid == nil, let hw = IPodKnowledge.hardwareIdentifier(at: device.rootURL),
+               hw.range(of: "^[A-Fa-f0-9]{16}$", options: .regularExpression) != nil {
+                guid = hw
+            }
+            if let guid {
+                existingLines.append("FirewireGuid: 0x\(guid)")
+            }
+        }
+        let content = existingLines.joined(separator: "\n") + "\n"
+        try content.write(to: sysInfoURL, atomically: true, encoding: .utf8)
+        // If no hardware profile was detected prior to writing SysInfo, write the provenance marker
+        // so IPodKnowledge does not misclassify our configured ModelNumStr as fresh hardware detection.
+        if device.identity.profileID == nil {
+            let markerURL = deviceDir.appendingPathComponent("MusicBridgeIdentity.json")
+            if !FileManager.default.fileExists(atPath: markerURL.path) {
+                let marker: [String: Any] = [
+                    "schema": 1,
+                    "originalProfileID": NSNull(),
+                    "writtenModelCode": code4,
+                    "configuredProfileID": profile.id
+                ]
+                if let markerData = try? JSONSerialization.data(withJSONObject: marker, options: [.prettyPrinted]) {
+                    try? markerData.write(to: markerURL, options: .atomic)
+                }
+            }
+        }
+        var updated = device
+        var refreshedIdentity = IPodKnowledge.read(at: device.rootURL)
+        refreshedIdentity.userConfirmedProfileID = device.identity.userConfirmedProfileID
+        updated.identity = refreshedIdentity
+        return (updated, true)
     }
 
     private func readExistingTrackKeys(engine: URL, config: URL, device: IPodDevice) -> Set<String> {
@@ -467,7 +565,7 @@ struct NativeIPodImporter: Sendable {
         }
         if transcode != 0 || copy != add {
             let detailPart = opDetail.isEmpty ? "" : "；涉及曲目：\(opDetail)"
-            throw NativeImportError.invalidPlanDetail("引擎计划对 \(transcode) 首曲目执行静默转码（复制 \(copy) / 新增 \(add)），已停止写入以保护无损规格。\(stats)\(detailPart)。")
+            throw NativeImportError.invalidPlanDetail("引擎计划对 \(transcode) 首曲目执行转码（复制 \(copy) / 新增 \(add)），已停止写入以保护无损规格。\(stats)\(detailPart)。请确认设备机型支持 ALAC 无损，或先将源文件无损转换为 16bit / 44.1–48kHz ALAC (.m4a) 后重试。")
         }
         if add + existing != sourceCount {
             let warnings = (doc["scanWarnings"] as? [Any] ?? []).prefix(2).map { "\($0)" }.joined(separator: "；")
