@@ -2858,6 +2858,11 @@ proxy: ""
                     queue = nativeTask?.total; phase = "等待确认原生导入"
                     taskTitle = "预计新增 \(plan.summary.additions) 首 · 已有 \(plan.summary.existing) 首"
                     taskDetail = "预览已完成，尚未写入设备"
+                    if plan.skippedExisting > 0 {
+                        let sample = plan.skippedExistingTracks.prefix(3).joined(separator: "、")
+                        let suffix = plan.skippedExistingTracks.count > 3 ? " 等" : ""
+                        log("文件夹原生预览增量去重：跳过设备已有 \(plan.skippedExisting) 首（不修改旧歌元数据）：\(sample)\(suffix)")
+                    }
                     if plan.sourceCount == 0 {
                         phase = "没有首轮兼容歌曲，等待选择"
                         nativeReview = NativeConversionReview(plan: plan, imported: 0, existing: 0)
@@ -3146,6 +3151,11 @@ proxy: ""
                 queue = nativeTask?.total; phase = "等待确认原生导入"
                 taskTitle = "预计新增 \(plan.summary.additions) 首 · 已有 \(plan.summary.existing) 首"
                 taskDetail = "预览已完成，尚未写入设备"
+                if plan.skippedExisting > 0 {
+                    let sample = plan.skippedExistingTracks.prefix(3).joined(separator: "、")
+                    let suffix = plan.skippedExistingTracks.count > 3 ? " 等" : ""
+                    log("原生预览增量去重：跳过设备已有 \(plan.skippedExisting) 首（不修改旧歌元数据）：\(sample)\(suffix)")
+                }
                 if plan.sourceCount == 0 {
                     phase = "没有首轮兼容歌曲，等待选择"
                     nativeReview = NativeConversionReview(plan: plan, imported: 0, existing: 0)
@@ -3358,7 +3368,7 @@ proxy: ""
     func fail(_ title: String, _ detail: String) {
         progressMonitor?.cancel()
         busy = false; failed = true; phase = "需要检查"; taskTitle = title; taskDetail = detail
-        log(title)
+        log(detail.isEmpty ? title : "\(title)：\(detail)")
     }
 
     func log(_ message: String) {

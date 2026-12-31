@@ -221,6 +221,38 @@ enum NativeEngineChecks {
         let afterSecondStage = try invoke(engine, common + ["device", "music", "--tracks"])
         let allTracks = try JSONSerialization.jsonObject(with: afterSecondStage.1) as! [[String: Any]]
         precondition(afterSecondStage.0 == 0 && allTracks.count == 3)
+
+        // v9.7 regression: near-empty iPod + incremental dedup when an existing track on iPod
+        // has a metadata difference (e.g. genre) alongside a brand-new track. podkit plans
+        // update-metadata for the existing track; NativeIPodImporter must skip the existing track
+        // without modifying it on the iPod and cleanly import the new track.
+        let incrementalDir = base.appendingPathComponent("incremental-dedup")
+        try manager.createDirectory(at: incrementalDir, withIntermediateDirectories: true)
+        let existingWithDiffMeta = incrementalDir.appendingPathComponent("existing-diff.mp3")
+        let brandNewTrack = incrementalDir.appendingPathComponent("brand-new.m4a")
+        let genExisting = try invoke(ffmpegBinary,
+            ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=44100", "-t", "0.1", "-ac", "2", "-c:a", "libmp3lame",
+             "-metadata", "title=直接复制", "-metadata", "artist=测试歌手", "-metadata", "album=保留原专辑", "-metadata", "genre=Mandopop",
+             existingWithDiffMeta.path])
+        precondition(genExisting.0 == 0)
+        let genNew = try invoke(ffmpegBinary,
+            ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=523:sample_rate=44100", "-t", "0.1", "-ac", "2", "-c:a", "alac",
+             "-metadata", "title=全新单曲", "-metadata", "artist=新歌手", "-metadata", "album=新专辑",
+             brandNewTrack.path])
+        precondition(genNew.0 == 0)
+        let incrementalPlan = try service.prepare(
+            files: [(existingWithDiffMeta, incrementalDir), (brandNewTrack, incrementalDir)],
+            device: fixture, missing: 0) { _ in }
+        defer { try? manager.removeItem(at: incrementalPlan.workspace) }
+        precondition(incrementalPlan.summary.additions == 1 && incrementalPlan.summary.existing == 1 && incrementalPlan.skippedExisting == 1)
+        let incrementalResult = try service.execute(incrementalPlan) { _ in }
+        precondition(incrementalResult.completed == 1 && incrementalResult.existing == 1 && incrementalResult.backup != nil)
+        let afterIncremental = try invoke(engine, common + ["device", "music", "--tracks"])
+        let finalTracks = try JSONSerialization.jsonObject(with: afterIncremental.1) as! [[String: Any]]
+        precondition(afterIncremental.0 == 0 && finalTracks.count == 4)
+        let untouchedExisting = finalTracks.first { ($0["title"] as? String) == "直接复制" }
+        precondition(untouchedExisting != nil && (untouchedExisting?["genre"] as? String) == nil)
+        print("PASS: incremental dedup skips existing track with metadata diff without modifying iPod database and adds new tracks")
         print("PASS: strict ALAC PCM equality; high-resolution deferral; \(NativeAudioTools.resamplerName) + 16-bit conversion; engine copy-only plan; readback/repeat; originals preserved")
         print("PASS: production importer with isolated mount validator; ready/deferred split; no-op first stage; second-stage database backup/write/readback")
     }

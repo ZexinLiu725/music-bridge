@@ -247,6 +247,11 @@ struct BridgeChecks {
         let encoded = try JSONSerialization.data(withJSONObject: valid, options: .prettyPrinted)
         let parsed = try NativeIPodImporter.parsePlan(encoded, sourceCount: 3)
         precondition(parsed == NativePlanSummary(additions: 2, existing: 1, conversions: 0))
+        // Non-fatal scanWarnings must not block an otherwise safe copy-only import plan:
+        var withWarnings = valid
+        withWarnings["scanWarnings"] = ["Large artwork resized"]
+        let parsedWithWarnings = try NativeIPodImporter.parsePlan(JSONSerialization.data(withJSONObject: withWarnings), sourceCount: 3)
+        precondition(parsedWithWarnings == NativePlanSummary(additions: 2, existing: 1, conversions: 0))
         var hiddenTranscode = valid
         var enginePlan = valid["plan"] as! [String: Int]
         enginePlan["tracksToTranscode"] = 1; enginePlan["tracksToCopy"] = 1
@@ -255,9 +260,35 @@ struct BridgeChecks {
         for key in ["tracksToRemove", "tracksToUpdate", "tracksToUpgrade"] {
             var unsafe = valid
             var plan = valid["plan"] as! [String: Int]; plan[key] = 1; unsafe["plan"] = plan
-            do { _ = try NativeIPodImporter.parsePlan(JSONSerialization.data(withJSONObject: unsafe), sourceCount: 3); preconditionFailure("Unsafe plan accepted") }
-            catch {}
+            if key == "tracksToUpdate" {
+                unsafe["operations"] = [
+                    ["type": "copy", "track": "a"],
+                    ["type": "update-metadata", "track": "周杰伦 - 晴天", "changes": [["field": "genre", "from": "Pop", "to": "Mandopop"]]]
+                ]
+            }
+            let unsafeData = try JSONSerialization.data(withJSONObject: unsafe)
+            do { _ = try NativeIPodImporter.parsePlan(unsafeData, sourceCount: 3); preconditionFailure("Unsafe plan accepted") }
+            catch let err as NativeImportError {
+                let desc = err.localizedDescription
+                precondition(desc.contains("新增 2 首") && desc.contains("跳过已有 1 首"))
+                if key == "tracksToUpdate" {
+                    precondition(desc.contains("周杰伦 - 晴天") && desc.contains("genre"))
+                }
+            }
         }
+        // extractExistingMetadataUpdateLabels must only accept pure metadata updates with zero removals/upgrades/transcodes:
+        var pureMetaUpdate = valid
+        var metaPlan = valid["plan"] as! [String: Int]; metaPlan["tracksToUpdate"] = 1; pureMetaUpdate["plan"] = metaPlan
+        pureMetaUpdate["operations"] = [
+            ["type": "copy", "track": "新歌"],
+            ["type": "update-metadata", "track": "周杰伦 - 晴天", "changes": [["field": "genre", "from": "Pop", "to": "Mandopop"]]]
+        ]
+        let extracted = NativeIPodImporter.extractExistingMetadataUpdateLabels(try JSONSerialization.data(withJSONObject: pureMetaUpdate))
+        precondition(extracted == Set([NativeIPodImporter.normalizedMatchKey("周杰伦 - 晴天")]))
+        var mixedRemoveAndUpdate = pureMetaUpdate
+        var mixedPlan = metaPlan; mixedPlan["tracksToRemove"] = 1; mixedRemoveAndUpdate["plan"] = mixedPlan
+        let mixedData = try JSONSerialization.data(withJSONObject: mixedRemoveAndUpdate)
+        precondition(NativeIPodImporter.extractExistingMetadataUpdateLabels(mixedData) == nil)
         do { _ = try NativeIPodImporter.parsePlan(encoded, sourceCount: 4); preconditionFailure("Missing source accepted") } catch {}
         do { _ = try NativeIPodImporter.parsePlan(Data("{} trailing".utf8), sourceCount: 3); preconditionFailure("Invalid output accepted") } catch {}
         let success = Data("{\"success\":true,\"dryRun\":false,\"result\":{\"completed\":2,\"failed\":0}}".utf8)

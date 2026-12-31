@@ -1,14 +1,16 @@
+import AVFoundation
 import Foundation
 import Darwin
 
 enum NativeImportError: LocalizedError {
-    case missingEngine, incompatibleEngine, invalidDevice, invalidPlan, libraryChanged, engineFailed, backupFailed
+    case missingEngine, incompatibleEngine, invalidDevice, invalidPlan, invalidPlanDetail(String), libraryChanged, engineFailed, backupFailed
     var errorDescription: String? {
         switch self {
-        case .missingEngine: return "尚未安装原生导入引擎。请按 README 安装 podkit 0.6.0 后重试；Rockbox 导入仍可使用。"
+        case .missingEngine: return "尚未安装原生导入引擎。请到「设置 → 组件与服务」点「重新安装组件」后重试；Rockbox 导入仍可使用。"
         case .incompatibleEngine: return "原生导入需要 podkit 0.6.0，当前版本尚未适配，已停止。"
         case .invalidDevice: return "原生音乐库不可用或设备已变化。请确认 iPod 已挂载、可写，并已由官方工具初始化。"
         case .invalidPlan: return "导入计划无法确认，或包含对已有歌曲的修改，已停止写入。首版原生导入只支持新增歌曲。"
+        case .invalidPlanDetail(let detail): return detail
         case .libraryChanged: return "设备音乐库或待导入文件已变化，请重新预览。"
         case .engineFailed: return "原生同步未完整成功。请保留连接并检查设备；数据库备份保存在 work/native-imports 中，勿立即重复导入。"
         case .backupFailed: return "原生数据库备份未通过，已停止写入。"
@@ -29,6 +31,9 @@ struct NativeImportPlan: Identifiable, Sendable {
     var assessment: NativeAudioAssessment? = nil
     var playlist: PlaylistSelection? = nil
     var unmatchedSongs: [PlaylistSong] = []
+    var stagedCount: Int? = nil
+    var skippedExisting: Int = 0
+    var skippedExistingTracks: [String] = []
     var backupURL: URL { workspace.appendingPathComponent("database-backup") }
 }
 
@@ -133,6 +138,7 @@ struct NativeIPodImporter: Sendable {
         let workspace = root.appendingPathComponent("work/native-imports/\(id.uuidString)")
         let source = workspace.appendingPathComponent("music")
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        var stagedEntries: [(folder: URL, file: URL)] = []
         for (index, item) in assessment.ready.enumerated() {
             try Task.checkCancellation()
             let original = item.url
@@ -154,6 +160,7 @@ struct NativeIPodImporter: Sendable {
             guard try signature(original) == before else {
                 throw NativeImportError.libraryChanged
             }
+            stagedEntries.append((folder: folder, file: destination))
             progress("准备同规格导入副本 \(index + 1) / \(assessment.ready.count)")
             } catch {
                 // Remove only this task's failed local copy, so the CLI cannot scan it.
@@ -169,16 +176,81 @@ struct NativeIPodImporter: Sendable {
         let stamps = try databaseSnapshot(device)
         progress("正在读取原生数据库并生成导入预览")
         var summary = NativePlanSummary(additions: 0, existing: 0, conversions: 0)
-        if !assessment.ready.isEmpty {
+        var skippedExisting = 0
+        var skippedExistingTracks: [String] = []
+        var remainingStagedCount = stagedEntries.count
+        if !stagedEntries.isEmpty {
             let preview = try run(engine, arguments: Self.arguments(config: config, device: device, dryRun: true), timeout: 1800, device: device)
-            guard preview.status == 0 else { throw NativeImportError.invalidPlan }
-            summary = try Self.parsePlan(preview.data, sourceCount: assessment.ready.count)
+            guard preview.status == 0 else {
+                let errText = (String(data: preview.stderr, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let outText = (String(data: preview.data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let snippet = String((errText.isEmpty ? outText : errText).prefix(220))
+                if snippet.isEmpty {
+                    throw NativeImportError.invalidPlanDetail("原生导入引擎预检退出异常（代码 \(preview.status)），已停止写入。")
+                }
+                throw NativeImportError.invalidPlanDetail("原生导入引擎预检未通过（代码 \(preview.status)）：\(snippet)")
+            }
+            // podkit 0.6.0 has --skip-upgrades but no --skip-updates/--add-only flag:
+            // when a local track matches an existing track on the iPod with any metadata
+            // difference (e.g. genre/year/artwork), podkit plans update-metadata instead of
+            // skipping it. In additive-only mode, exclude those already-on-device staged copies
+            // and re-verify a strictly copy-only plan so new tracks import without modifying old ones.
+            if let updateLabels = Self.extractExistingMetadataUpdateLabels(preview.data), !updateLabels.isEmpty {
+                let deviceTrackKeys = readExistingTrackKeys(engine: engine, config: config, device: device)
+                var removedFolders: [URL] = []
+                for entry in stagedEntries {
+                    let tags = Self.readTrackTags(entry.file)
+                    let label = Self.normalizedMatchKey(tags.artist.isEmpty ? tags.title : "\(tags.artist) - \(tags.title)")
+                    let titleOnly = Self.normalizedMatchKey(tags.title)
+                    let matchesUpdateOp = (!label.isEmpty && updateLabels.contains(label))
+                        || (!titleOnly.isEmpty && updateLabels.contains(titleOnly))
+                    guard matchesUpdateOp else { continue }
+                    if !deviceTrackKeys.isEmpty {
+                        let pairKey = Self.normalizedMatchKey("\(tags.artist)|\(tags.title)")
+                        let titleKey = Self.normalizedMatchKey("|\(tags.title)")
+                        guard deviceTrackKeys.contains(pairKey) || deviceTrackKeys.contains(titleKey) else { continue }
+                    }
+                    removedFolders.append(entry.folder)
+                    let display = tags.artist.isEmpty ? tags.title : "\(tags.artist) - \(tags.title)"
+                    skippedExistingTracks.append(display.isEmpty ? entry.file.deletingPathExtension().lastPathComponent : display)
+                }
+                if !removedFolders.isEmpty {
+                    for folder in removedFolders {
+                        try? FileManager.default.removeItem(at: folder)
+                    }
+                    skippedExisting = removedFolders.count
+                    remainingStagedCount = stagedEntries.count - skippedExisting
+                    if remainingStagedCount == 0 {
+                        summary = NativePlanSummary(additions: 0, existing: skippedExisting, conversions: 0)
+                    } else {
+                        progress("已跳过 \(skippedExisting) 首设备已有曲目，正在重新确认纯新增计划")
+                        let retry = try run(engine, arguments: Self.arguments(config: config, device: device, dryRun: true), timeout: 1800, device: device)
+                        guard retry.status == 0 else {
+                            let errText = (String(data: retry.stderr, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            let outText = (String(data: retry.data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            let snippet = String((errText.isEmpty ? outText : errText).prefix(220))
+                            throw NativeImportError.invalidPlanDetail("跳过已有曲目后二次预检失败（代码 \(retry.status)）：\(snippet)")
+                        }
+                        let retrySummary = try Self.parsePlan(retry.data, sourceCount: remainingStagedCount)
+                        summary = NativePlanSummary(
+                            additions: retrySummary.additions,
+                            existing: retrySummary.existing + skippedExisting,
+                            conversions: retrySummary.conversions
+                        )
+                    }
+                } else {
+                    summary = try Self.parsePlan(preview.data, sourceCount: stagedEntries.count)
+                }
+            } else {
+                summary = try Self.parsePlan(preview.data, sourceCount: stagedEntries.count)
+            }
         }
         try validate(device)
         guard try databaseSnapshot(device) == stamps else { throw NativeImportError.libraryChanged }
         return NativeImportPlan(id: id, device: device, engine: engine, workspace: workspace,
                                 sourceCount: assessment.ready.count, missing: missing, summary: summary,
-                                databaseFiles: stamps, stagedFiles: try snapshot(source), assessment: assessment, playlist: playlist)
+                                databaseFiles: stamps, stagedFiles: try snapshot(source), assessment: assessment, playlist: playlist,
+                                stagedCount: remainingStagedCount, skippedExisting: skippedExisting, skippedExistingTracks: skippedExistingTracks)
     }
 
     func execute(_ plan: NativeImportPlan, progress: @Sendable (String) -> Void) throws -> NativeImportResult {
@@ -201,8 +273,14 @@ struct NativeIPodImporter: Sendable {
             .write(to: config, atomically: true, encoding: .utf8)
         progress("正在重新确认导入计划")
         let preview = try run(plan.engine, arguments: Self.arguments(config: config, device: plan.device, dryRun: true), timeout: 1800, device: plan.device)
+        let expectedStagedCount = plan.stagedCount ?? plan.sourceCount
+        let expectedEngineSummary = NativePlanSummary(
+            additions: plan.summary.additions,
+            existing: max(0, plan.summary.existing - plan.skippedExisting),
+            conversions: plan.summary.conversions
+        )
         guard preview.status == 0,
-              try Self.parsePlan(preview.data, sourceCount: plan.sourceCount) == plan.summary else {
+              try Self.parsePlan(preview.data, sourceCount: expectedStagedCount) == expectedEngineSummary else {
             throw NativeImportError.libraryChanged
         }
         let beforeCount = try readTrackCount(plan)
@@ -256,6 +334,107 @@ struct NativeIPodImporter: Sendable {
         return tracks.count
     }
 
+    private func readExistingTrackKeys(engine: URL, config: URL, device: IPodDevice) -> Set<String> {
+        guard let output = try? run(engine, arguments: ["--config", config.path,
+            "--device", device.rootURL.path, "--json", "--no-color", "--no-tips", "device", "music", "--tracks"],
+            timeout: 120, device: device),
+              output.status == 0,
+              let tracks = try? JSONSerialization.jsonObject(with: output.data) as? [[String: Any]] else {
+            return []
+        }
+        var keys = Set<String>()
+        for track in tracks {
+            let title = (track["title"] as? String) ?? ""
+            let artist = (track["artist"] as? String) ?? ""
+            guard !title.isEmpty else { continue }
+            keys.insert(Self.normalizedMatchKey("\(artist)|\(title)"))
+            keys.insert(Self.normalizedMatchKey("|\(title)"))
+        }
+        return keys
+    }
+
+    static func normalizedMatchKey(_ value: String) -> String {
+        value.precomposedStringWithCanonicalMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    static func extractExistingMetadataUpdateLabels(_ data: Data) -> Set<String>? {
+        guard let documents = try? jsonDocuments(data), documents.count == 1, let doc = documents.first,
+              doc["success"] as? Bool == true, doc["dryRun"] as? Bool == true,
+              let plan = doc["plan"] as? [String: Any],
+              (doc["errors"] as? [Any] ?? []).isEmpty,
+              (plan["tracksToRemove"] as? Int) == 0,
+              (plan["tracksToUpgrade"] as? Int) == 0,
+              (plan["tracksToTranscode"] as? Int) == 0,
+              let update = plan["tracksToUpdate"] as? Int, update > 0,
+              let operations = doc["operations"] as? [[String: Any]] else {
+            return nil
+        }
+        let nonCopy = operations.filter { ($0["type"] as? String) != "copy" }
+        guard !nonCopy.isEmpty,
+              nonCopy.allSatisfy({ op in
+                  let type = op["type"] as? String ?? ""
+                  return type == "update-metadata" || type == "update-sync-tag"
+              }) else {
+            return nil
+        }
+        var labels = Set<String>()
+        for op in nonCopy {
+            if let track = op["track"] as? String, !track.isEmpty {
+                labels.insert(normalizedMatchKey(track))
+            }
+        }
+        return labels.isEmpty ? nil : labels
+    }
+
+    private static func readTrackTags(_ url: URL) -> (title: String, artist: String, album: String) {
+        let asset = AVURLAsset(url: url)
+        let semaphore = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable { var title = ""; var artist = ""; var album = "" }
+        let box = Box()
+        Task.detached(priority: .utility) {
+            if let items = try? await asset.load(.commonMetadata) {
+                for item in items {
+                    guard let value = try? await item.load(.stringValue), !value.isEmpty else { continue }
+                    switch item.commonKey {
+                    case .commonKeyTitle?: if box.title.isEmpty { box.title = value }
+                    case .commonKeyArtist?: if box.artist.isEmpty { box.artist = value }
+                    case .commonKeyAlbumName?: if box.album.isEmpty { box.album = value }
+                    default: break
+                    }
+                }
+            }
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 5.0)
+        if box.title.isEmpty {
+            box.title = url.deletingPathExtension().lastPathComponent
+        }
+        return (box.title, box.artist, box.album)
+    }
+
+    private static func formatNonCopyOperationDetails(_ operations: [[String: Any]]) -> String {
+        let nonCopy = operations.filter { ($0["type"] as? String) != "copy" }
+        guard !nonCopy.isEmpty else { return "" }
+        let items = nonCopy.prefix(3).map { op -> String in
+            let type = op["type"] as? String ?? "unknown"
+            let track = op["track"] as? String ?? "未知曲目"
+            if let changes = op["changes"] as? [[String: Any]], !changes.isEmpty {
+                let fields = changes.prefix(3).map { change -> String in
+                    let field = change["field"] as? String ?? "字段"
+                    let fromVal = change["from"].map { "\($0)" } ?? "空"
+                    let toVal = change["to"].map { "\($0)" } ?? "空"
+                    return "\(field)(\(String(fromVal.prefix(24))) → \(String(toVal.prefix(24))))"
+                }.joined(separator: "、")
+                return "\(track) [\(type): \(fields)]"
+            }
+            return "\(track) [\(type)]"
+        }
+        let suffix = nonCopy.count > 3 ? " 等共 \(nonCopy.count) 首" : ""
+        return items.joined(separator: "；") + suffix
+    }
+
     static func parsePlan(_ data: Data, sourceCount: Int) throws -> NativePlanSummary {
         let documents = try jsonDocuments(data)
         guard documents.count == 1, let doc = documents.first,
@@ -264,14 +443,41 @@ struct NativeIPodImporter: Sendable {
               let add = plan["tracksToAdd"] as? Int, add >= 0,
               let existing = plan["tracksExisting"] as? Int, existing >= 0,
               let transcode = plan["tracksToTranscode"] as? Int, transcode >= 0,
-              let copy = plan["tracksToCopy"] as? Int, copy >= 0,
-              add + existing == sourceCount, transcode == 0, copy == add,
-              ["tracksToRemove", "tracksToUpdate", "tracksToUpgrade"].allSatisfy({ plan[$0] as? Int == 0 }),
-              (doc["scanWarnings"] as? [Any] ?? []).isEmpty,
-              (doc["errors"] as? [Any] ?? []).isEmpty,
-              let operations = doc["operations"] as? [[String: Any]], operations.count == add,
-              operations.allSatisfy({ $0["type"] as? String == "copy" }) else {
+              let copy = plan["tracksToCopy"] as? Int, copy >= 0 else {
+            let raw = String((String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+            if !raw.isEmpty {
+                throw NativeImportError.invalidPlanDetail("导入计划返回格式异常，已停止写入。引擎原文：\(raw)")
+            }
             throw NativeImportError.invalidPlan
+        }
+        let errors = doc["errors"] as? [Any] ?? []
+        if !errors.isEmpty {
+            let errSummary = errors.prefix(3).map { "\($0)" }.joined(separator: "；")
+            throw NativeImportError.invalidPlanDetail("引擎预检报错，已停止写入：\(String(errSummary.prefix(200)))")
+        }
+        let remove = plan["tracksToRemove"] as? Int ?? -1
+        let update = plan["tracksToUpdate"] as? Int ?? -1
+        let upgrade = plan["tracksToUpgrade"] as? Int ?? -1
+        let operations = doc["operations"] as? [[String: Any]] ?? []
+        let stats = "计划统计：新增 \(add) 首、跳过已有 \(existing) 首、修改 \(max(0, update)) 首、移除 \(max(0, remove)) 首、升级 \(max(0, upgrade)) 首"
+        let opDetail = formatNonCopyOperationDetails(operations)
+        if remove != 0 || update != 0 || upgrade != 0 {
+            let detailPart = opDetail.isEmpty ? "" : "；涉及曲目：\(opDetail)"
+            throw NativeImportError.invalidPlanDetail("计划包含对设备已有歌曲的修改，已停止写入以保护原有旧歌。\(stats)\(detailPart)。")
+        }
+        if transcode != 0 || copy != add {
+            let detailPart = opDetail.isEmpty ? "" : "；涉及曲目：\(opDetail)"
+            throw NativeImportError.invalidPlanDetail("引擎计划对 \(transcode) 首曲目执行静默转码（复制 \(copy) / 新增 \(add)），已停止写入以保护无损规格。\(stats)\(detailPart)。")
+        }
+        if add + existing != sourceCount {
+            let warnings = (doc["scanWarnings"] as? [Any] ?? []).prefix(2).map { "\($0)" }.joined(separator: "；")
+            let warnPart = warnings.isEmpty ? "" : "；扫描警告：\(String(warnings.prefix(120)))"
+            throw NativeImportError.invalidPlanDetail("待导入共 \(sourceCount) 首，但引擎识别合计 \(add + existing) 首（\(stats)）\(warnPart)。")
+        }
+        guard operations.count == add,
+              operations.allSatisfy({ $0["type"] as? String == "copy" }) else {
+            let detailPart = opDetail.isEmpty ? "" : "；非复制项：\(opDetail)"
+            throw NativeImportError.invalidPlanDetail("导入操作清单与纯新增复制计划不一致，已停止写入。\(stats)\(detailPart)。")
         }
         return NativePlanSummary(additions: add, existing: existing, conversions: transcode)
     }
@@ -401,7 +607,7 @@ struct NativeIPodImporter: Sendable {
     }
 
     private func run(_ executable: URL, arguments: [String], timeout: TimeInterval,
-                     device: IPodDevice? = nil) throws -> (status: Int32, data: Data) {
+                     device: IPodDevice? = nil) throws -> (status: Int32, data: Data, stderr: Data) {
         let process = Process()
         process.executableURL = executable; process.arguments = arguments
         // Ignore the user's podkit env/config and close stdin; never answer prompts automatically.
@@ -410,12 +616,21 @@ struct NativeIPodImporter: Sendable {
         process.environment = environment
         process.standardInput = FileHandle.nullDevice
         let output = FileManager.default.temporaryDirectory.appendingPathComponent("musicbridge-native-\(UUID()).json")
+        let errFile = FileManager.default.temporaryDirectory.appendingPathComponent("musicbridge-native-err-\(UUID()).txt")
         FileManager.default.createFile(atPath: output.path, contents: nil)
-        defer { try? FileManager.default.removeItem(at: output) }
+        FileManager.default.createFile(atPath: errFile.path, contents: nil)
+        defer {
+            try? FileManager.default.removeItem(at: output)
+            try? FileManager.default.removeItem(at: errFile)
+        }
         let handle = try FileHandle(forWritingTo: output)
-        defer { try? handle.close() }
+        let errHandle = try FileHandle(forWritingTo: errFile)
+        defer {
+            try? handle.close()
+            try? errHandle.close()
+        }
         process.standardOutput = handle
-        process.standardError = FileHandle.nullDevice
+        process.standardError = errHandle
         try process.run()
         let deadline = Date().addingTimeInterval(timeout)
         while process.isRunning {
@@ -435,6 +650,7 @@ struct NativeIPodImporter: Sendable {
         }
         process.waitUntilExit()
         guard try signature(output).size < 32 * 1024 * 1024 else { throw NativeImportError.invalidPlan }
-        return (process.terminationStatus, try Data(contentsOf: output))
+        let stderrData = (try? Data(contentsOf: errFile)) ?? Data()
+        return (process.terminationStatus, try Data(contentsOf: output), stderrData)
     }
 }

@@ -1,5 +1,13 @@
 # 更新日志 / Changelog
 
+## [9.7] — 2026-12-31
+
+### 修复 / Fixed
+- 原生导入增量去重不再因已有曲目元数据差异整批中止：设备上已有、同名但流派/年份等字段不同的旧歌自动跳过（不修改旧歌），新歌正常预览导入，只增不删不变。
+  Native import incremental dedup no longer aborts the whole batch over metadata differences on existing tracks: tracks already on the device with differing genre/year etc. are skipped untouched, new tracks import normally, add-only guarantee unchanged.
+- 原生导入报错与运行日志带具体原因：计划统计（新增/跳过/修改/移除/升级）、涉及曲目与冲突字段、引擎错误摘要，不再只有一句「预览未完成」。
+  Native import errors and logs now show the concrete reason: plan counts, affected tracks, conflicting fields and engine error summary.
+
 ## [9.6] — 2026-12-30
 
 ### 修复 / Fixed
