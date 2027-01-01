@@ -1,5 +1,11 @@
 # 更新日志 / Changelog
 
+## [10.1] — 2027-01-01
+
+### 修复 / Fixed
+- 原生写入引擎 podkit 漏装：组件包内文件名为 podkit-arm64，此前安装代码找不到而静默跳过，全新用户一直显示未安装。现按架构正确安装，缺失时设置页一键补齐。
+  Fixed podkit engine never installing for fresh users (pack ships `podkit-arm64`, installer looked for `podkit`); Settings now offers one-click completion.
+
 ## [10.0] — 2027-01-01
 
 ### 改进 / Improved

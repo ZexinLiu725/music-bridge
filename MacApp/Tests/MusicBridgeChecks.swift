@@ -214,6 +214,7 @@ struct BridgeChecks {
         try await testReadinessCancellationAndOutput()
         try await testOverseasLoopAndLifecycleRegression()
         try await testV100FourImprovementsRegression()
+        try testV101PodkitInstallAndIntegrityRegression()
         print("PASS: device/import guards; quality/cover persistence; real launch arguments; cancellation; bounded motion/accessibility; config preservation; import path containment; stale readiness and EOF output")
     }
 
@@ -909,5 +910,71 @@ struct BridgeChecks {
         precondition(joinedLogs.contains("HTTP 502 @ /m3u8"), "Logs missing HTTP 502 @ /m3u8: \(joinedLogs)")
 
         print("PASS: v10.0 sub-endpoint+status logs, component version self-check, proxy passthrough, and real track title capture")
+    }
+
+    /// v10.1 regression suite:
+    /// 1) Component pack containing only `podkit-arm64` (no plain `podkit`) installs to
+    ///    `work/native-tools/podkit-0.6.0/podkit` with 0755 and is resolved by NativeIPodImporter.
+    /// 2) `podkit-x64` architecture match, plain `podkit` fallback (ignoring a `podkit/` directory),
+    ///    and explicit failure (never silent skip) when no podkit binary exists in the pack.
+    /// 3) Integrity check flags missing podkit even when `.component-pack-version` matches `components-6`.
+    static func testV101PodkitInstallAndIntegrityRegression() throws {
+        let manager = FileManager.default
+        let base = manager.temporaryDirectory.appendingPathComponent("MusicBridgeV101-\(UUID())", isDirectory: true)
+        try manager.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: base) }
+
+        // Case 1: Pack with ONLY podkit-arm64 (exact components-6 layout on Apple Silicon)
+        let extractedArm = base.appendingPathComponent("extracted-arm", isDirectory: true)
+        let appSupport = base.appendingPathComponent("AppSupport", isDirectory: true)
+        let compRoot = appSupport.appendingPathComponent("MusicBridge", isDirectory: true)
+        try manager.createDirectory(at: extractedArm, withIntermediateDirectories: true)
+        try manager.createDirectory(at: compRoot, withIntermediateDirectories: true)
+        let armSrc = extractedArm.appendingPathComponent("podkit-arm64")
+        try "#!/bin/sh\necho 0.6.0\n".write(to: armSrc, atomically: true, encoding: .utf8)
+        let installedArm = try BridgeModel.installPodkit(from: extractedArm, into: compRoot, archName: "podkit-arm64")
+        let expectedPath = compRoot.appendingPathComponent("work/native-tools/podkit-0.6.0/podkit").path
+        precondition(installedArm.path == expectedPath, "Unexpected podkit install path: \(installedArm.path)")
+        precondition(manager.isExecutableFile(atPath: expectedPath), "Installed podkit must be executable (0755)")
+        let resolved = NativeIPodImporter.resolveEngineURL(
+            root: base.appendingPathComponent("UserHomeMusicBridge", isDirectory: true),
+            appSupportDirectory: appSupport,
+            bundleResourceURL: nil
+        )
+        precondition(resolved?.path == expectedPath, "NativeIPodImporter failed to resolve installed podkit: \(String(describing: resolved))")
+
+        // Case 2: Pack with ONLY podkit-x64 + a decoy `podkit/` directory
+        let extractedX64 = base.appendingPathComponent("extracted-x64", isDirectory: true)
+        let compRootX64 = base.appendingPathComponent("comp-x64", isDirectory: true)
+        try manager.createDirectory(at: extractedX64.appendingPathComponent("podkit", isDirectory: true), withIntermediateDirectories: true)
+        try manager.createDirectory(at: compRootX64, withIntermediateDirectories: true)
+        try "#!/bin/sh\necho 0.6.0\n".write(to: extractedX64.appendingPathComponent("podkit-x64"), atomically: true, encoding: .utf8)
+        let installedX64 = try BridgeModel.installPodkit(from: extractedX64, into: compRootX64, archName: "podkit-x64")
+        precondition(manager.isExecutableFile(atPath: installedX64.path))
+
+        // Case 3: Pack missing podkit entirely MUST throw explicitly (never silent skip)
+        let extractedEmpty = base.appendingPathComponent("extracted-empty", isDirectory: true)
+        try manager.createDirectory(at: extractedEmpty, withIntermediateDirectories: true)
+        var threwMissing = false
+        do {
+            _ = try BridgeModel.installPodkit(from: extractedEmpty, into: compRoot, archName: "podkit-arm64")
+        } catch {
+            threwMissing = error.localizedDescription.contains("podkit-arm64")
+        }
+        precondition(threwMissing, "installPodkit must throw explicitly when podkit is missing from pack")
+
+        // Case 4: Component integrity check flags missing podkit even when version marker is components-6
+        try (BridgeModel.expectedComponentPackVersion + "\n")
+            .write(to: BridgeModel.componentVersionFile(in: compRoot), atomically: true, encoding: .utf8)
+        let missingPodkitIntegrity = BridgeModel.checkComponentIntegrity(componentsRoot: compRoot, podkitInstalled: false)
+        precondition(missingPodkitIntegrity.installed == "components-6"
+                     && missingPodkitIntegrity.podkitMissing == true
+                     && missingPodkitIntegrity.outdated == true)
+        let healthyIntegrity = BridgeModel.checkComponentIntegrity(componentsRoot: compRoot, podkitInstalled: true)
+        precondition(healthyIntegrity.installed == "components-6"
+                     && healthyIntegrity.podkitMissing == false
+                     && healthyIntegrity.outdated == false)
+
+        print("PASS: v10.1 podkit-arm64/x64 architecture install, explicit missing-binary failure, and podkit integrity self-check")
     }
 }

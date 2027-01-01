@@ -480,12 +480,14 @@ struct SettingsPage: View {
                 MBFormRow(
                     title: "运行组件包",
                     subtitle: model.componentsMissing
-                        ? "尚未备齐运行组件，点击右侧按钮将自动下载并校验完整性。"
-                        : (model.componentsOutdated
-                           ? "当前组件版本（\(model.installedComponentVersion ?? "未知/旧版")）与预期（\(BridgeModel.expectedComponentPackVersion)）不一致，建议点击右侧一键重装。"
-                           : "组件已就绪（\(BridgeModel.expectedComponentPackVersion)）；如遇服务更新或密钥轮换，可随时重新安装最新组件包。")
+                        ? "尚未备齐运行组件，点击右侧按钮将自动下载并校验完整性（含下载引擎与原生写入引擎 podkit）。"
+                        : (model.podkitMissing
+                           ? "缺少原生写入引擎（podkit），点击右侧按钮可一键补齐（自动保留 Apple 登录态与本地曲库）。"
+                           : (model.componentsOutdated
+                              ? "当前组件版本（\(model.installedComponentVersion ?? "未知/旧版")）与预期（\(BridgeModel.expectedComponentPackVersion)）不一致，建议点击右侧一键重装。"
+                              : "组件已就绪（\(BridgeModel.expectedComponentPackVersion)）；如遇服务更新或密钥轮换，可随时重新安装最新组件包。"))
                 ) {
-                    Button(model.provisioning ? "正在备齐…" : (model.componentsMissing ? "一键备齐组件" : (model.componentsOutdated ? "一键更新组件" : "重新安装组件"))) {
+                    Button(model.provisioning ? "正在备齐…" : (model.componentsMissing ? "一键备齐组件" : (model.podkitMissing ? "一键补齐组件" : (model.componentsOutdated ? "一键更新组件" : "重新安装组件")))) {
                         model.provisionComponents()
                     }
                     .buttonStyle(MBSecondaryButtonStyle())
@@ -500,13 +502,13 @@ struct SettingsPage: View {
             VStack(spacing: 0) {
                 MBFormRow(
                     title: "下载引擎（amdl + wrapper）",
-                    subtitle: model.componentsOutdated
+                    subtitle: model.componentsOutdated && !model.podkitMissing
                         ? "已安装版本：\(model.installedComponentVersion ?? "未知/旧版") · 预期：\(BridgeModel.expectedComponentPackVersion)"
                         : "由组件包自动配置（\(model.installedComponentVersion ?? BridgeModel.expectedComponentPackVersion)）"
                 ) {
                     MBStatusPill(
-                        text: model.componentsMissing ? "缺失" : (model.componentsOutdated ? "需更新" : "就绪"),
-                        tone: model.componentsMissing ? .danger : (model.componentsOutdated ? .warning : .success)
+                        text: model.componentsMissing ? "缺失" : (model.componentsOutdated && !model.podkitMissing ? "需更新" : "就绪"),
+                        tone: model.componentsMissing ? .danger : (model.componentsOutdated && !model.podkitMissing ? .warning : .success)
                     )
                 }
                 MBHairline()
@@ -514,8 +516,25 @@ struct SettingsPage: View {
                     MBStatusPill(text: model.nativeHelperBundled ? "就绪" : "缺失", tone: model.nativeHelperBundled ? .success : .danger)
                 }
                 MBHairline()
-                MBFormRow(title: "原生写入引擎（podkit）", subtitle: "仅原生 iPod 曲库导入需要，Rockbox 不受影响") {
-                    MBStatusPill(text: model.podkitAvailable ? "已安装" : "未安装", tone: model.podkitAvailable ? .success : .neutral)
+                MBFormRow(
+                    title: "原生写入引擎（podkit）",
+                    subtitle: model.podkitAvailable
+                        ? "仅原生 iPod 曲库导入需要，已随组件包就绪（podkit 0.6.0）"
+                        : "随运行组件包一并安装（自动保留登录态与曲库）；Rockbox 导入不受影响"
+                ) {
+                    HStack(spacing: 8) {
+                        MBStatusPill(
+                            text: model.podkitAvailable ? "已安装" : "未安装",
+                            tone: model.podkitAvailable ? .success : .warning
+                        )
+                        if !model.podkitAvailable {
+                            Button(model.provisioning ? "正在补齐…" : "一键补齐") {
+                                model.provisionComponents()
+                            }
+                            .buttonStyle(MBSecondaryButtonStyle())
+                            .disabled(model.provisioning)
+                        }
+                    }
                 }
                 MBHairline()
                 MBFormRow(title: "音频处理工具（ffmpeg）", subtitle: "用于封面压图、超规格转换与 Cover Flow 专辑聚合") {

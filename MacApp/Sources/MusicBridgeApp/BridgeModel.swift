@@ -490,6 +490,82 @@ final class BridgeModel: ObservableObject {
     /// so stale pre-components-6 installs surface a clear one-click reinstall prompt.
     nonisolated static let expectedComponentPackVersion = "components-6"
 
+    nonisolated static func currentArchitecturePodkitName() -> String {
+        #if arch(arm64)
+        return "podkit-arm64"
+        #elseif arch(x86_64)
+        return "podkit-x64"
+        #else
+        return "podkit"
+        #endif
+    }
+
+    nonisolated static func resolvePackedPodkit(
+        in extracted: URL,
+        archName: String = currentArchitecturePodkitName()
+    ) -> URL? {
+        let fm = FileManager.default
+        let isRegularFile: (URL) -> Bool = { url in
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+        }
+        let candidates = [
+            extracted.appendingPathComponent(archName),
+            extracted.appendingPathComponent("work/native-tools/podkit-0.6.0/\(archName)"),
+            extracted.appendingPathComponent("native-tools/podkit-0.6.0/\(archName)"),
+            extracted.appendingPathComponent("podkit-0.6.0/\(archName)"),
+            extracted.appendingPathComponent("work/native-tools/podkit-0.6.0/podkit"),
+            extracted.appendingPathComponent("native-tools/podkit-0.6.0/podkit"),
+            extracted.appendingPathComponent("podkit-0.6.0/podkit"),
+            extracted.appendingPathComponent("podkit")
+        ]
+        if let direct = candidates.first(where: isRegularFile) {
+            return direct
+        }
+        guard let walker = fm.enumerator(at: extracted, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            return nil
+        }
+        var fallback: URL?
+        while let item = walker.nextObject() as? URL {
+            guard isRegularFile(item) else { continue }
+            if item.lastPathComponent == archName { return item }
+            if item.lastPathComponent == "podkit", fallback == nil { fallback = item }
+        }
+        return fallback
+    }
+
+    /// Installs the architecture-matched podkit binary from an extracted component pack
+    /// into `<componentsRoot>/work/native-tools/podkit-0.6.0/podkit` with 0755 permissions.
+    /// Throws explicitly when missing so a broken pack can never skip podkit silently.
+    @discardableResult
+    nonisolated static func installPodkit(
+        from extracted: URL,
+        into componentsRoot: URL,
+        archName: String = currentArchitecturePodkitName()
+    ) throws -> URL {
+        let fm = FileManager.default
+        guard let packedPodkit = resolvePackedPodkit(in: extracted, archName: archName) else {
+            throw NSError(
+                domain: "MusicBridge",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "组件包缺少当前架构的原生写入引擎（\(archName)），已中止安装"]
+            )
+        }
+        let targetPodkitDir = componentsRoot.appendingPathComponent("work/native-tools/podkit-0.6.0", isDirectory: true)
+        try fm.createDirectory(at: targetPodkitDir, withIntermediateDirectories: true)
+        let targetPodkit = targetPodkitDir.appendingPathComponent("podkit")
+        if fm.fileExists(atPath: targetPodkit.path) { try fm.removeItem(at: targetPodkit) }
+        try fm.copyItem(at: packedPodkit, to: targetPodkit)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: targetPodkit.path)
+        let siblingNode = packedPodkit.deletingLastPathComponent().appendingPathComponent("musicbridge-libgpod.node")
+        if fm.fileExists(atPath: siblingNode.path) {
+            let targetNode = targetPodkitDir.appendingPathComponent("musicbridge-libgpod.node")
+            if fm.fileExists(atPath: targetNode.path) { try fm.removeItem(at: targetNode) }
+            try? fm.copyItem(at: siblingNode, to: targetNode)
+        }
+        return targetPodkit
+    }
+
     nonisolated static func componentVersionFile(in componentsRoot: URL) -> URL {
         componentsRoot.appendingPathComponent(".component-pack-version")
     }
@@ -502,9 +578,19 @@ final class BridgeModel: ObservableObject {
         return (resolved, resolved != expectedComponentPackVersion)
     }
 
+    nonisolated static func checkComponentIntegrity(
+        componentsRoot: URL,
+        podkitInstalled: Bool
+    ) -> (installed: String?, podkitMissing: Bool, outdated: Bool) {
+        let version = checkComponentVersion(in: componentsRoot)
+        let missingPodkit = !podkitInstalled
+        return (version.installed, missingPodkit, version.outdated || missingPodkit)
+    }
+
     @Published private(set) var componentsMissing = false
     @Published private(set) var installedComponentVersion: String?
     @Published private(set) var componentsOutdated = false
+    @Published private(set) var podkitMissing = false
     /// True while the components pack is being downloaded or laid down.
     @Published private(set) var provisioning = false
     @Published private(set) var provisionProgress: Double = 0
@@ -1044,16 +1130,22 @@ final class BridgeModel: ObservableObject {
         if files.fileExists(atPath: wrapperDir.appendingPathComponent("login-local.sh").path), !dataDiskValid() { missing.append("登录数据盘") }
         componentsMissing = !missing.isEmpty || !files.fileExists(atPath: wrapperDir.appendingPathComponent("login-local.sh").path)
         hasComponentResumeData = files.fileExists(atPath: componentsResumeFile.path)
+        let hasPodkit = podkitAvailable
         if !componentsMissing {
-            let versionCheck = Self.checkComponentVersion(in: componentsRoot)
+            let integrity = Self.checkComponentIntegrity(componentsRoot: componentsRoot, podkitInstalled: hasPodkit)
             let previouslyOutdated = componentsOutdated
-            installedComponentVersion = versionCheck.installed
-            componentsOutdated = versionCheck.outdated
-            if versionCheck.outdated && !previouslyOutdated {
-                log("组件版本提示：已安装版本（\(versionCheck.installed ?? "未知/旧版")）与预期（\(Self.expectedComponentPackVersion)）不一致，建议在「设置 → 组件与服务」点「一键更新组件」。")
+            let previouslyMissingPodkit = podkitMissing
+            installedComponentVersion = integrity.installed
+            podkitMissing = integrity.podkitMissing
+            componentsOutdated = integrity.outdated
+            if integrity.podkitMissing && !previouslyMissingPodkit {
+                log("组件自检提示：缺少原生写入引擎 podkit，建议在「设置 → 组件与服务」点「一键更新组件」补齐（保留 Apple 登录态与曲库）。")
+            } else if integrity.outdated && !previouslyOutdated && !integrity.podkitMissing {
+                log("组件版本提示：已安装版本（\(integrity.installed ?? "未知/旧版")）与预期（\(Self.expectedComponentPackVersion)）不一致，建议在「设置 → 组件与服务」点「一键更新组件」。")
             }
         } else {
             installedComponentVersion = nil
+            podkitMissing = !hasPodkit
             componentsOutdated = false
         }
         if !missing.isEmpty {
@@ -1463,35 +1555,10 @@ final class BridgeModel: ObservableObject {
         try fm.copyItem(at: packedDylib, to: targetDylib)
         let workDir = componentsRoot.appendingPathComponent("work", isDirectory: true)
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
-        // Install podkit 0.6.0 if included in the component pack (components-6+),
-        // so fresh GitHub users get native iPod database support automatically.
-        let podkitCandidates = [
-            extracted.appendingPathComponent("work/native-tools/podkit-0.6.0/podkit"),
-            extracted.appendingPathComponent("native-tools/podkit-0.6.0/podkit"),
-            extracted.appendingPathComponent("podkit-0.6.0/podkit"),
-            extracted.appendingPathComponent("podkit")
-        ]
-        let foundPodkit: URL? = podkitCandidates.first(where: { fm.fileExists(atPath: $0.path) }) ?? {
-            guard let walker = fm.enumerator(at: extracted, includingPropertiesForKeys: [.isRegularFileKey]) else { return nil }
-            while let item = walker.nextObject() as? URL {
-                if item.lastPathComponent == "podkit" { return item }
-            }
-            return nil
-        }()
-        if let packedPodkit = foundPodkit {
-            let targetPodkitDir = workDir.appendingPathComponent("native-tools/podkit-0.6.0", isDirectory: true)
-            try fm.createDirectory(at: targetPodkitDir, withIntermediateDirectories: true)
-            let targetPodkit = targetPodkitDir.appendingPathComponent("podkit")
-            if fm.fileExists(atPath: targetPodkit.path) { try fm.removeItem(at: targetPodkit) }
-            try fm.copyItem(at: packedPodkit, to: targetPodkit)
-            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: targetPodkit.path)
-            let siblingNode = packedPodkit.deletingLastPathComponent().appendingPathComponent("musicbridge-libgpod.node")
-            if fm.fileExists(atPath: siblingNode.path) {
-                let targetNode = targetPodkitDir.appendingPathComponent("musicbridge-libgpod.node")
-                if fm.fileExists(atPath: targetNode.path) { try fm.removeItem(at: targetNode) }
-                try? fm.copyItem(at: siblingNode, to: targetNode)
-            }
-        }
+        // Install architecture-matched podkit 0.6.0 (podkit-arm64 / podkit-x64,
+        // fallback to plain podkit) so fresh GitHub users get native iPod support.
+        let installedPodkit = try Self.installPodkit(from: extracted, into: componentsRoot)
+        log("已安装原生写入引擎 podkit（\(Self.currentArchitecturePodkitName())）→ \(installedPodkit.path)")
         let targetWrapper = workDir.appendingPathComponent("wrapper-lite-macos", isDirectory: true)
         let savedData = staging.appendingPathComponent("saved-data", isDirectory: true)
         try fm.createDirectory(at: savedData, withIntermediateDirectories: true)
