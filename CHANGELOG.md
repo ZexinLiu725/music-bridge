@@ -1,5 +1,15 @@
 # 更新日志 / Changelog
 
+## [9.9] — 2027-01-01
+
+### 修复 / Fixed
+- 下载失败不再无限轮回重试：下载与封装双阶段都加止损，失败后停下并在队列与日志明示原因（脱敏），临时文件清扫，运行日志落盘、重启保留上轮记录。
+  Download failures no longer retry forever: loop guards now cover both download and packaging stages, failures stop with a clear reason in queue and log, temp files are swept, and logs persist across restarts.
+- 大歌单与含数字歌名不再被误判为网络错误（如 500 首歌单、500 Miles）。
+  Large playlists and track titles containing numbers (e.g. 500-track lists, "500 Miles") are no longer misread as HTTP errors.
+- 部分专辑曲目标题显示为 songs 时改为显示「第 N 首」。
+  Tracks whose title came through as "songs" now show as "Track N".
+
 ## [9.8] — 2026-12-31
 
 ### 修复 / Fixed

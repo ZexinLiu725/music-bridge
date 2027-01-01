@@ -212,6 +212,7 @@ struct BridgeChecks {
         try testDownloadProgressAndLibraryConfiguration()
         try testPlaylistPreparation()
         try await testReadinessCancellationAndOutput()
+        try await testOverseasLoopAndLifecycleRegression()
         print("PASS: device/import guards; quality/cover persistence; real launch arguments; cancellation; bounded motion/accessibility; config preservation; import path containment; stale readiness and EOF output")
     }
 
@@ -318,7 +319,7 @@ struct BridgeChecks {
         func run(_ executable: String, _ args: [String]) throws -> Data {
             let task = Process(); task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/" + executable)
             task.arguments = args
-            let pipe = Pipe(); task.standardOutput = pipe; task.standardError = FileHandle.nullDevice
+            let pipe = Pipe(); task.standardOutput = pipe; task.standardError = FileHandle.nullDevice; task.standardInput = FileHandle.nullDevice
             try task.run(); let data = pipe.fileHandleForReading.readDataToEndOfFile(); task.waitUntilExit()
             precondition(task.terminationStatus == 0); return data
         }
@@ -423,7 +424,8 @@ struct BridgeChecks {
         let song = downloads.appendingPathComponent("finished.m4a")
         let encoder = Process()
         encoder.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
-        encoder.arguments = ["-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.1", "-c:a", "alac", song.path]
+        encoder.arguments = ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.1", "-c:a", "alac", song.path]
+        encoder.standardInput = FileHandle.nullDevice
         try encoder.run()
         encoder.waitUntilExit()
         precondition(encoder.terminationStatus == 0)
@@ -584,5 +586,216 @@ struct BridgeChecks {
         }
         precondition(!manager.fileExists(atPath: base.appendingPathComponent("first-marker").path))
         precondition(output.contains("second-output-without-newline"), "Unexpected runner output: \(output)")
+    }
+
+    /// v9.9 end-to-end regression suite covering the three required scenarios:
+    /// 1) Overseas (AU) download API failure with oscillating progress & cover.tmp-* artifact
+    /// 2) Decryption/muxing failure with corrupt 754-byte m4a shell & *.tmp-* artifact
+    /// 3) Healthy download with valid 44.1kHz ALAC file landing on disk
+    @MainActor
+    static func testOverseasLoopAndLifecycleRegression() async throws {
+        // Pure unit guards: downloading-phase oscillation must trip loop detector (previously missed).
+        var dlOscillator = DownloadLoopGuard.ProgressLoopDetector()
+        var dlTripped = false
+        for value in [7.0, 19, 17, 0, 12, 7, 10, 23, 4] {
+            if dlOscillator.observe(percent: value, decrypting: false, downloading: true, threshold: 2) {
+                dlTripped = true
+            }
+        }
+        precondition(dlTripped && dlOscillator.resets >= 2)
+
+        // Healthy downloading -> decrypting phase transition must NEVER trip loop detector.
+        var phaseTransition = DownloadLoopGuard.ProgressLoopDetector()
+        for (pct, dl, dec) in [(0.0, true, false), (45.0, true, false), (88.0, true, false),
+                               (0.0, false, true), (50.0, false, true), (100.0, false, true)] {
+            precondition(!phaseTransition.observe(percent: pct, decrypting: dec, downloading: dl, threshold: 2))
+        }
+
+        // Sanitized error extraction must never leak secrets and must NOT misclassify
+        // Track N of M headers or numeric song titles (e.g. 500 Miles, Room 404, 500-track playlists).
+        let secretLine = "ERROR media-user-token=SUPER_SECRET_TOKEN_12345 403 Forbidden"
+        let extractedSecret = DownloadLoopGuard.extractSanitizedError(from: secretLine)
+        precondition(extractedSecret != nil && !extractedSecret!.reason.contains("SUPER_SECRET_TOKEN_12345"))
+        precondition(DownloadLoopGuard.extractSanitizedError(from: "Track 1 of 500: 500 Miles") == nil)
+        precondition(DownloadLoopGuard.extractSanitizedError(from: "Track 12 of 404: Room 404") == nil)
+        precondition(DownloadLoopGuard.extractSanitizedError(from: "Track 3 of 12: 403 Forbidden Love") == nil)
+        precondition(DownloadLoopGuard.extractSanitizedError(from: "Saving 01. 500 Miles.m4a") == nil)
+        precondition(DownloadLoopGuard.extractSanitizedError(from: "Saving 02. Room 404.m4a") == nil)
+        precondition(DownloadLoopGuard.extractSanitizedError(from: "WARN RESTY HTTP 403 Forbidden")?.isPermanentSkip == false)
+        precondition(DownloadLoopGuard.extractSanitizedError(from: "HTTP/1.1 500 Internal Server Error")?.reason.contains("HTTP 5xx") == true)
+        precondition(DownloadLoopGuard.extractSanitizedError(from: "request failed with status=404")?.reason.contains("HTTP 404") == true)
+        precondition(DownloadLoopGuard.extractSanitizedError(from: "error code 429 rate limited")?.reason.contains("HTTP 429") == true)
+        precondition(DownloadLoopGuard.extractSanitizedError(from: "Track not available in au")?.isPermanentSkip == true)
+
+        // 12-track album stuck in 0% -> 8% decryption loop must also trip stop-loss.
+        var albumMuxLoop = DownloadLoopGuard.ProgressLoopDetector()
+        var albumMuxTripped = false
+        for value in [0.0, 8, 0, 8, 0, 8, 0] {
+            if albumMuxLoop.observe(percent: value, decrypting: true, downloading: false, threshold: 3) {
+                albumMuxTripped = true
+            }
+        }
+        precondition(albumMuxTripped && albumMuxLoop.resets >= 3)
+
+        let manager = FileManager.default
+        let base = manager.temporaryDirectory.appendingPathComponent("MusicBridgeV99Regression-\(UUID())", isDirectory: true)
+        try manager.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: base) }
+
+        func waitUntilIdle(_ model: BridgeModel, timeoutSeconds: Double = 10) async -> Bool {
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
+            while Date() < deadline {
+                if !model.busy { return true }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            return !model.busy
+        }
+
+        func makeEnvironment(_ label: String, scriptBody: String) throws -> (root: URL, components: URL, prefs: UserDefaults, suite: String) {
+            let envRoot = base.appendingPathComponent(label + "-root", isDirectory: true)
+            let envComp = base.appendingPathComponent(label + "-comp", isDirectory: true)
+            try manager.createDirectory(at: envRoot, withIntermediateDirectories: true)
+            try manager.createDirectory(at: envComp, withIntermediateDirectories: true)
+            let mockAmdl = envComp.appendingPathComponent("amdl")
+            try ("#!/bin/sh\nset -eu\n" + scriptBody + "\n").write(to: mockAmdl, atomically: true, encoding: .utf8)
+            try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockAmdl.path)
+            let suite = "MusicBridgeV99.\(label).\(UUID().uuidString)"
+            let prefs = UserDefaults(suiteName: suite)!
+            prefs.set("au", forKey: "appleAccountStorefront")
+            return (envRoot, envComp, prefs, suite)
+        }
+
+        // Scenario 1: Overseas (AU) API failure + oscillating download progress + cover.tmp-* residue + log persistence
+        do {
+            let env = try makeEnvironment("au-api-loop", scriptBody: """
+            mkdir -p "AM-DL downloads/ICONIC - Single"
+            printf "fake-cover" > "AM-DL downloads/ICONIC - Single/cover.jpg"
+            printf "partial-tmp" > "AM-DL downloads/ICONIC - Single/cover.tmp-1269792031"
+            echo "Track 1 of 11: ICONIC"
+            echo "WARN RESTY HTTP 403 Forbidden for au license"
+            i=0
+            while [ $i -lt 40 ]; do
+              echo "Downloading... 7%"
+              echo "Downloading... 19%"
+              echo "Downloading... 17%"
+              echo "Downloading... 0%"
+              echo "Downloading... 12%"
+              echo "Downloading... 7%"
+              echo "Downloading... 10%"
+              echo "Downloading... 23%"
+              echo "Downloading... 0%"
+              sleep 0.05
+              i=$((i + 1))
+            done
+            """)
+            defer { env.prefs.removePersistentDomain(forName: env.suite) }
+            let runner = DownloaderRunner(statusProbe: { _, cb in cb(.success(())) })
+            let model = BridgeModel(root: env.root, preferences: env.prefs, deviceProvider: { [] },
+                                    monitorDevices: false, componentsRoot: env.components, runner: runner)
+            model.source = "https://music.apple.com/au/playlist/iconic/pl.u-au123"
+            model.startOrStop()
+            let settled1 = await waitUntilIdle(model, timeoutSeconds: 8)
+            precondition(settled1, "AU download loop was not terminated promptly")
+            precondition(model.failed, "AU failed download must end in failed state")
+            precondition(model.taskDetail.contains("401/403") || model.taskDetail.contains("授权") || model.taskDetail.contains("回退"),
+                         "Failure detail missing root cause: \(model.taskDetail)")
+            let albumDir = env.root.appendingPathComponent("AM-DL downloads/ICONIC - Single", isDirectory: true)
+            precondition(manager.fileExists(atPath: albumDir.appendingPathComponent("cover.jpg").path), "cover.jpg should be kept")
+            precondition(!manager.fileExists(atPath: albumDir.appendingPathComponent("cover.tmp-1269792031").path), "cover.tmp-* must be cleaned up")
+            let joinedLogs = model.logs.joined(separator: "\n")
+            precondition(joinedLogs.contains("开始下载") && joinedLogs.contains("下载轮回止损") && joinedLogs.contains("下载终局"),
+                         "Logs missing download lifecycle events: \(joinedLogs)")
+            precondition(joinedLogs.contains("cover.tmp-1269792031"), "Logs should record temporary file cleanup")
+            model.shutdown()
+
+            // Verify persisted logs survive app restart
+            let restarted = BridgeModel(root: env.root, preferences: env.prefs, deviceProvider: { [] },
+                                        monitorDevices: false, componentsRoot: env.components)
+            defer { restarted.shutdown() }
+            let restartedLogs = restarted.logs.joined(separator: "\n")
+            precondition(restartedLogs.contains("—— 以上为上次运行记录 ——") && restartedLogs.contains("下载轮回止损"),
+                         "Persisted logs did not survive restart: \(restartedLogs)")
+        }
+
+        // Scenario 2: Decryption/muxing failure + corrupt 754-byte m4a shell + *.tmp-* residue
+        do {
+            let env = try makeEnvironment("mux-fail", scriptBody: """
+            mkdir -p "AM-DL downloads/MuxFail"
+            dd if=/dev/zero of="AM-DL downloads/MuxFail/01. Broken.m4a" bs=754 count=1 2>/dev/null
+            printf "tmp-mux" > "AM-DL downloads/MuxFail/track.tmp-9988"
+            echo "Track 1 of 1: Broken"
+            echo "Downloading... 50%"
+            echo "Downloading... 100%"
+            echo "Decrypting... 15%"
+            echo "detected alac error while muxing"
+            echo "Decrypting... 0%"
+            echo "Decrypting... 18%"
+            echo "Decrypting... 0%"
+            echo "Decrypting... 20%"
+            echo "Decrypting... 0%"
+            sleep 2
+            """)
+            defer { env.prefs.removePersistentDomain(forName: env.suite) }
+            let runner = DownloaderRunner(statusProbe: { _, cb in cb(.success(())) })
+            let model = BridgeModel(root: env.root, preferences: env.prefs, deviceProvider: { [] },
+                                    monitorDevices: false, componentsRoot: env.components, runner: runner)
+            defer { model.shutdown() }
+            model.source = "https://music.apple.com/au/song/broken/123456789"
+            model.startOrStop()
+            let settled2 = await waitUntilIdle(model, timeoutSeconds: 8)
+            precondition(settled2, "Muxing failure loop did not terminate")
+            precondition(model.failed, "Muxing failure must end in failed state")
+            precondition(model.taskDetail.contains("封装") || model.taskDetail.contains("解密") || model.taskDetail.contains("ALAC"),
+                         "Muxing failure detail missing reason: \(model.taskDetail)")
+            let muxDir = env.root.appendingPathComponent("AM-DL downloads/MuxFail", isDirectory: true)
+            precondition(!manager.fileExists(atPath: muxDir.appendingPathComponent("01. Broken.m4a").path), "Corrupt 754-byte m4a must be removed")
+            precondition(!manager.fileExists(atPath: muxDir.appendingPathComponent("track.tmp-9988").path), "Temporary mux artifact must be removed")
+        }
+
+        // Scenario 3: Normal healthy download (44.1kHz ALAC .m4a lands on disk cleanly)
+        do {
+            let validM4A = base.appendingPathComponent("valid-44k.m4a")
+            let ffmpegPath = (try? NativeAudioTools.tool("ffmpeg").path) ?? "/opt/homebrew/bin/ffmpeg"
+            let gen = Process()
+            gen.executableURL = URL(fileURLWithPath: ffmpegPath)
+            gen.arguments = ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=r=44100:c=pink:d=1.2",
+                             "-ac", "2", "-c:a", "alac", validM4A.path]
+            gen.standardInput = FileHandle.nullDevice
+            gen.standardError = FileHandle.nullDevice
+            try gen.run()
+            gen.waitUntilExit()
+            precondition(gen.terminationStatus == 0 && BridgeModel.isValidAudioFile(validM4A), "Failed to synthesize valid ALAC fixture")
+
+            let env = try makeEnvironment("healthy-dl", scriptBody: """
+            mkdir -p "AM-DL downloads/ICONIC - Single"
+            printf "good-cover" > "AM-DL downloads/ICONIC - Single/cover.jpg"
+            echo "Track 1 of 500: 500 Miles"
+            echo "Downloading... 25%"
+            echo "Downloading... 75%"
+            echo "Downloading... 100%"
+            echo "Decrypting... 40%"
+            echo "Decrypting... 100%"
+            cp "\(validM4A.path)" "AM-DL downloads/ICONIC - Single/01. ICONIC.m4a"
+            """)
+            defer { env.prefs.removePersistentDomain(forName: env.suite) }
+            let runner = DownloaderRunner(statusProbe: { _, cb in cb(.success(())) })
+            let model = BridgeModel(root: env.root, preferences: env.prefs, deviceProvider: { [] },
+                                    monitorDevices: false, componentsRoot: env.components, runner: runner)
+            defer { model.shutdown() }
+            model.source = "https://music.apple.com/au/song/iconic/987654321"
+            model.startOrStop()
+            let settled3 = await waitUntilIdle(model, timeoutSeconds: 10)
+            precondition(settled3, "Healthy download did not complete")
+            precondition(!model.failed && model.completed == 1, "Healthy download should succeed with 1 completed track")
+            let albumDir = env.root.appendingPathComponent("AM-DL downloads/ICONIC - Single", isDirectory: true)
+            let savedAudio = albumDir.appendingPathComponent("01. ICONIC.m4a")
+            precondition(manager.fileExists(atPath: savedAudio.path) && BridgeModel.isValidAudioFile(savedAudio), "Valid audio must land on disk")
+            let dirItems = (try? manager.contentsOfDirectory(at: albumDir, includingPropertiesForKeys: nil)) ?? []
+            precondition(dirItems.allSatisfy { !DownloadLoopGuard.isTemporaryDownloadArtifact($0) }, "No temporary artifacts may remain")
+            let joinedLogs = model.logs.joined(separator: "\n")
+            precondition(joinedLogs.contains("开始下载") && joinedLogs.contains("下载终局[完成]"), "Logs must record start and completion")
+        }
+
+        print("PASS: v9.9 overseas API loop guard, mux failure guard, tmp cleanup, log persistence, and healthy download regression")
     }
 }

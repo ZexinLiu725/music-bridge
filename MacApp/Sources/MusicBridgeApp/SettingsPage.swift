@@ -525,17 +525,24 @@ struct SettingsPage: View {
             VStack(spacing: 0) {
                 MBFormRow(
                     title: "诊断记录",
-                    subtitle: "实时记录歌单解析、下载匹配、重试与设备导入状态，不含账号敏感信息。"
+                    subtitle: "实时记录歌单解析、下载匹配、每首开始/失败/重试与终局，重启后保留上次关键记录，不含账号敏感信息。"
                 ) {
-                    Button(copiedLogs ? "已复制" : "复制全部日志") {
-                        let text = model.logs.joined(separator: "\n")
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
-                        copiedLogs = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { copiedLogs = false }
+                    HStack(spacing: 8) {
+                        Button("清空日志") {
+                            model.clearLogs()
+                        }
+                        .buttonStyle(MBSecondaryButtonStyle())
+                        .disabled(model.logs.isEmpty)
+                        Button(copiedLogs ? "已复制" : "复制全部日志") {
+                            let text = model.logs.joined(separator: "\n")
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                            copiedLogs = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { copiedLogs = false }
+                        }
+                        .buttonStyle(MBSecondaryButtonStyle())
+                        .disabled(model.logs.isEmpty)
                     }
-                    .buttonStyle(MBSecondaryButtonStyle())
-                    .disabled(model.logs.isEmpty)
                 }
 
                 MBHairline()
