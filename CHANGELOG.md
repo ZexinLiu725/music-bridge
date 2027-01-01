@@ -1,5 +1,17 @@
 # 更新日志 / Changelog
 
+## [10.0] — 2027-01-01
+
+### 改进 / Improved
+- 下载异常日志带具体接口与状态码（如 HTTP 500 @ /key），定位更快；脱敏不变。
+  Download error logs now include the failing endpoint and status code (e.g. HTTP 500 @ /key).
+- 组件版本自检：设置页显示已装组件版本，旧版一键更新（老用户首次升级显示「需更新」属正常，点一次即可，不影响登录与曲库）。
+  Component version self-check with one-click update in Settings.
+- 代理设置透传给本地下载服务；无代理零变化。
+  Proxy settings are now passed through to the local download service.
+- 队列与日志显示真实歌名，替代「第 N 首」。
+  Queue and logs show real track titles instead of "Track N".
+
 ## [9.9] — 2027-01-01
 
 ### 修复 / Fixed

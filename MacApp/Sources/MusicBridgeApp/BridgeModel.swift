@@ -145,6 +145,72 @@ enum DownloadLoopGuard {
         return code?.lowercased()
     }
 
+    static func configProxy(from config: String) -> String? {
+        guard let range = config.range(
+            of: "(?m)^proxy:[ \\t]*\"?([^\"\\n#]*)\"?[ \\t]*$",
+            options: .regularExpression) else { return nil }
+        let line = String(config[range])
+        guard let colon = line.firstIndex(of: ":") else { return nil }
+        let value = line[line.index(after: colon)...]
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+        return value.isEmpty ? nil : value
+    }
+
+    /// Rewrites host-loopback proxy URLs (`127.0.0.1` / `localhost`) to QEMU SLIRP's
+    /// host gateway (`10.0.2.2`) so wrapper-lite inside the guest VM can reach a local proxy.
+    static func guestProxyURL(from proxy: String) -> String {
+        let trimmed = proxy.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var comps = URLComponents(string: trimmed), let host = comps.host else {
+            return trimmed
+        }
+        let lowerHost = host.lowercased()
+        if lowerHost == "127.0.0.1" || lowerHost == "localhost" {
+            comps.host = "10.0.2.2"
+            return comps.string ?? trimmed
+        }
+        return trimmed
+    }
+
+    /// Strips any embedded credentials from a proxy URL before logging.
+    static func sanitizedProxySummary(_ proxy: String) -> String {
+        guard let comps = URLComponents(string: proxy.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let host = comps.host, !host.isEmpty else {
+            return "已配置"
+        }
+        let scheme = comps.scheme ?? "http"
+        if let port = comps.port { return "\(scheme)://\(host):\(port)" }
+        return "\(scheme)://\(host)"
+    }
+
+    /// Extracts a real track title from the line immediately following `Track N of M: songs`,
+    /// rejecting progress bars, audio-spec lines, errors, JSON, and status notices.
+    static func extractTrackTitleCandidate(from rawLine: String) -> String? {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 160 else { return nil }
+        if trimmed.hasPrefix("[") || trimmed.hasPrefix("{") || trimmed.hasPrefix("===") || trimmed.hasPrefix("---") {
+            return nil
+        }
+        let lower = trimmed.lowercased()
+        if lower.contains("downloading") || lower.contains("decrypting")
+            || lower.contains("audio integrity") || lower.contains("already exists")
+            || lower.contains("lite-server") || lower.contains("wrapper-lite")
+            || lower.hasPrefix("warning:") || lower.hasPrefix("queue ") || lower.hasPrefix("track ")
+            || lower.hasPrefix("lossless") || lower.hasPrefix("hi-res") || lower.hasPrefix("dolby") {
+            return nil
+        }
+        if trimmed.range(of: "(?<![0-9])\\d{1,3}%", options: .regularExpression) != nil { return nil }
+        if trimmed.range(of: "(?i)^\\d{1,2}-bit\\s*/\\s*\\d+\\s*hz", options: .regularExpression) != nil { return nil }
+        if extractSanitizedError(from: trimmed) != nil { return nil }
+        let stripped = trimmed.replacingOccurrences(of: "^\\d{1,3}\\.\\s+", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty,
+              stripped.caseInsensitiveCompare("songs") != .orderedSame,
+              stripped.caseInsensitiveCompare("music-videos") != .orderedSame else {
+            return nil
+        }
+        return stripped
+    }
+
     struct ProgressLoopDetector {
         enum Phase: Equatable {
             case idle, downloading, decrypting
@@ -210,8 +276,27 @@ enum DownloadLoopGuard {
         }
     }
 
+    private static func extractEndpointTag(from lower: String) -> String? {
+        for endpoint in ["/key", "/m3u8", "/license", "/webplayback", "/lyrics", "/status"] {
+            if lower.contains(endpoint) { return endpoint }
+        }
+        return nil
+    }
+
+    private static func extractStatusCode(from trimmed: String, codes: String) -> String? {
+        let pattern = "(?i)(?:http(?:/[0-9.]+)?|status|code|error|err|fail(?:ed)?|resty|response|returned)[^0-9\\n]{0,18}\\b(\(codes))\\b"
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+              match.numberOfRanges >= 2,
+              let range = Range(match.range(at: 1), in: trimmed) else {
+            return nil
+        }
+        return String(trimmed[range])
+    }
+
     /// Extracts a concise, user-safe failure reason from an amdl/wrapper output line
     /// without ever leaking cookies, authorization headers, or media-user-tokens.
+    /// Preserves the failing sub-endpoint (e.g. `/key`, `/m3u8`) and real HTTP status code when present.
     static func extractSanitizedError(from rawLine: String) -> (reason: String, isPermanentSkip: Bool)? {
         let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -221,10 +306,12 @@ enum DownloadLoopGuard {
             return nil
         }
         let lower = trimmed.lowercased()
+        let endpoint = extractEndpointTag(from: lower)
+        let endpointSuffix = endpoint.map { " @ \($0)" } ?? ""
         // Never treat lines carrying credentials/tokens as loggable diagnostics.
         let secretMarkers = ["media-user-token", "authorization:", "bearer ", "cookie:", "set-cookie"]
         if secretMarkers.contains(where: { lower.contains($0) }) {
-            return ("认证或请求头异常，请重新登录 Apple 账号后重试", false)
+            return ("认证或请求头异常\(endpointSuffix)，请重新登录 Apple 账号后重试", false)
         }
         if lower.contains("not available") || lower.contains("unavailable") || lower.contains("no salable") {
             return ("当前地区/账号不可用（无版权或未上架），已跳过", true)
@@ -238,41 +325,48 @@ enum DownloadLoopGuard {
         if lower.contains("detected alac error") || lower.contains("bad alac")
             || lower.contains("decrypt") && (lower.contains("fail") || lower.contains("error"))
             || lower.contains("write moov") || lower.contains("no mdat box") {
-            return ("音频解密或封装失败（ALAC/MP4 封装异常）", false)
+            return ("音频解密或封装失败（ALAC/MP4 封装异常\(endpointSuffix)）", false)
         }
-        let matchesStatus: (String) -> Bool = { codes in
-            let pattern = "(?i)(?:http(?:/[0-9.]+)?|status|code|error|err|fail(?:ed)?|resty|response|returned)[^0-9\\n]{0,18}\\b(?:\(codes))\\b"
-            return trimmed.range(of: pattern, options: .regularExpression) != nil
+        if let code = extractStatusCode(from: trimmed, codes: "401|403") {
+            return ("Apple 播放授权被拒绝（HTTP \(code)\(endpointSuffix)，请确认账号地区与登录状态）", false)
         }
-        if matchesStatus("401|403")
-            || ((lower.contains("forbidden") || lower.contains("unauthorized"))
-                && (lower.contains("http") || lower.contains("status") || lower.contains("error") || lower.contains("resty") || lower.contains("fail"))) {
-            return ("Apple 播放授权被拒绝（HTTP 401/403，请确认账号地区与登录状态）", false)
+        if (lower.contains("forbidden") || lower.contains("unauthorized"))
+            && (lower.contains("http") || lower.contains("status") || lower.contains("error") || lower.contains("resty") || lower.contains("fail")) {
+            return ("Apple 播放授权被拒绝（HTTP 401/403\(endpointSuffix)，请确认账号地区与登录状态）", false)
         }
-        if matchesStatus("404")
-            || (lower.contains("not found") && (lower.contains("http") || lower.contains("status") || lower.contains("error") || lower.contains("resty") || lower.contains("fail"))) {
-            return ("目标地区曲库未找到该音频流（HTTP 404）", false)
+        if let code = extractStatusCode(from: trimmed, codes: "404") {
+            return ("目标地区曲库未找到该音频流（HTTP \(code)\(endpointSuffix)）", false)
         }
-        if matchesStatus("429") || lower.contains("rate limit") || lower.contains("too many requests") {
-            return ("请求过于频繁被限流（HTTP 429），请稍后重试", false)
+        if lower.contains("not found") && (lower.contains("http") || lower.contains("status") || lower.contains("error") || lower.contains("resty") || lower.contains("fail")) {
+            return ("目标地区曲库未找到该音频流（HTTP 404\(endpointSuffix)）", false)
         }
-        if matchesStatus("500|502|503|504") || lower.contains("service unavailable") {
-            return ("Apple 下载服务或上游接口暂时不可用（HTTP 5xx）", false)
+        if let code = extractStatusCode(from: trimmed, codes: "429") {
+            return ("请求过于频繁被限流（HTTP \(code)\(endpointSuffix)），请稍后重试", false)
+        }
+        if lower.contains("rate limit") || lower.contains("too many requests") {
+            return ("请求过于频繁被限流（HTTP 429\(endpointSuffix)），请稍后重试", false)
+        }
+        if let code = extractStatusCode(from: trimmed, codes: "500|502|503|504") {
+            return ("Apple 下载服务或上游接口暂时不可用（HTTP \(code)\(endpointSuffix)）", false)
+        }
+        if lower.contains("service unavailable") {
+            return ("Apple 下载服务或上游接口暂时不可用（HTTP 503\(endpointSuffix)）", false)
         }
         if lower.contains("connection refused") || lower.contains("dial tcp") {
-            return ("本地下载服务或网络连接被拒绝，请检查登录服务与网络代理", false)
+            return ("本地下载服务或网络连接被拒绝\(endpointSuffix)，请检查登录服务与网络代理", false)
         }
         if lower.contains("timeout") || lower.contains("timed out") || lower.contains("deadline exceeded") {
-            return ("下载请求超时，请检查网络连接或代理设置", false)
+            return ("下载请求超时\(endpointSuffix)，请检查网络连接或代理设置", false)
         }
         if lower.contains("unexpected eof") || lower.contains("read_frame_eof") || lower.contains("stream_closed") {
-            return ("音频流下载中断（网络提前断开 EOF）", false)
+            return ("音频流下载中断（网络提前断开 EOF\(endpointSuffix)）", false)
         }
         if lower.contains("warn resty") || lower.contains("failed to get m3u8") || lower.contains("m3u8") && lower.contains("fail") {
-            return ("获取音频流清单（m3u8）失败，接口反复重试未成功", false)
+            let tag = endpoint ?? "/m3u8"
+            return ("获取音频流清单（\(tag)）失败，接口反复重试未成功", false)
         }
         if lower.contains("failed to rip song") || lower.contains("error downloading") || lower.contains("failed to get") {
-            return ("曲目下载或拉流失败（接口返回错误）", false)
+            return ("曲目下载或拉流失败（接口返回错误\(endpointSuffix)）", false)
         }
         return nil
     }
@@ -392,7 +486,25 @@ final class BridgeModel: ObservableObject {
     /// True when the downloader or the wrapper is not in place yet;
     /// the login surfaces then offer one-tap provisioning instead of
     /// sending the user off to fetch files by hand.
+    /// Expected component pack release tag; checked on startup and in Settings
+    /// so stale pre-components-6 installs surface a clear one-click reinstall prompt.
+    nonisolated static let expectedComponentPackVersion = "components-6"
+
+    nonisolated static func componentVersionFile(in componentsRoot: URL) -> URL {
+        componentsRoot.appendingPathComponent(".component-pack-version")
+    }
+
+    nonisolated static func checkComponentVersion(in componentsRoot: URL) -> (installed: String?, outdated: Bool) {
+        let marker = componentVersionFile(in: componentsRoot)
+        let installed = (try? String(contentsOf: marker, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = (installed?.isEmpty == false) ? installed : nil
+        return (resolved, resolved != expectedComponentPackVersion)
+    }
+
     @Published private(set) var componentsMissing = false
+    @Published private(set) var installedComponentVersion: String?
+    @Published private(set) var componentsOutdated = false
     /// True while the components pack is being downloaded or laid down.
     @Published private(set) var provisioning = false
     @Published private(set) var provisionProgress: Double = 0
@@ -447,6 +559,7 @@ final class BridgeModel: ObservableObject {
     private var appleBatchSameTrackRepeats = 0
     private var appleBatchTrackError: String?
     private var appleBatchTrackSkipped = false
+    private var awaitingAppleBatchTrackTitle = false
     private var currentSongPermanentSkipReason: String?
     private var currentSongErrorDetail: String?
     private var lastLoggedErrorKey: String?
@@ -931,6 +1044,18 @@ final class BridgeModel: ObservableObject {
         if files.fileExists(atPath: wrapperDir.appendingPathComponent("login-local.sh").path), !dataDiskValid() { missing.append("登录数据盘") }
         componentsMissing = !missing.isEmpty || !files.fileExists(atPath: wrapperDir.appendingPathComponent("login-local.sh").path)
         hasComponentResumeData = files.fileExists(atPath: componentsResumeFile.path)
+        if !componentsMissing {
+            let versionCheck = Self.checkComponentVersion(in: componentsRoot)
+            let previouslyOutdated = componentsOutdated
+            installedComponentVersion = versionCheck.installed
+            componentsOutdated = versionCheck.outdated
+            if versionCheck.outdated && !previouslyOutdated {
+                log("组件版本提示：已安装版本（\(versionCheck.installed ?? "未知/旧版")）与预期（\(Self.expectedComponentPackVersion)）不一致，建议在「设置 → 组件与服务」点「一键更新组件」。")
+            }
+        } else {
+            installedComponentVersion = nil
+            componentsOutdated = false
+        }
         if !missing.isEmpty {
             wrapperReady = false
             wrapperStarting = false
@@ -1160,19 +1285,30 @@ final class BridgeModel: ObservableObject {
     /// so a fresh login gets picked up without waiting for a download.
     /// A service the downloader started itself is left alone — the
     /// status probe sees it first.
+    private func configuredProxy() -> String? {
+        let configURL = root.appendingPathComponent("config.yaml")
+        guard let config = try? String(contentsOf: configURL, encoding: .utf8) else { return nil }
+        return DownloadLoopGuard.configProxy(from: config)
+    }
+
     private func ensureAppleServiceRunning() {
         if appleServiceProcess?.isRunning == true { return }
         if isWrapperQemuRunning() { return }
         let startScript = wrapperDir.appendingPathComponent("start-local.sh")
         guard FileManager.default.fileExists(atPath: startScript.path) else { return }
+        let proxy = configuredProxy()
+        let spec = DownloaderRunner.wrapperLaunchSpec(launcherPath: startScript.path, proxy: proxy)
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = [startScript.path]
+        process.executableURL = URL(fileURLWithPath: spec.executable)
+        process.arguments = spec.arguments
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
             appleServiceProcess = process
+            if let proxy {
+                log("本地下载服务已透传代理配置：\(DownloadLoopGuard.sanitizedProxySummary(proxy))")
+            }
         } catch {
             log("解密服务启动失败：\(error.localizedDescription)")
         }
@@ -1400,6 +1536,8 @@ final class BridgeModel: ObservableObject {
             if fm.fileExists(atPath: blank.path) { try fm.removeItem(at: blank) }
             try fm.moveItem(at: diskDownloaded, to: blank)
         }
+        try? (Self.expectedComponentPackVersion + "\n")
+            .write(to: Self.componentVersionFile(in: componentsRoot), atomically: true, encoding: .utf8)
     }
 
     /// Downloads the component pack while reporting progress into the
@@ -1852,6 +1990,7 @@ proxy: ""
         // so the Queue page's "跳过与异常" tab shows every skipped/failed song clearly,
         // deduplicating by track ordinal so repeated Track N of M headers NEVER spawn endless duplicate rows.
         var isTrackHeaderLine = false
+        var consumedTrackTitleLine = false
         if let range = line.range(of: "Track \\d+ of \\d+", options: .regularExpression) {
             isTrackHeaderLine = true
             let words = line[range].split(separator: " ")
@@ -1862,6 +2001,7 @@ proxy: ""
                 let isGenericResourceType = tail.isEmpty
                     || tail.caseInsensitiveCompare("songs") == .orderedSame
                     || tail.caseInsensitiveCompare("music-videos") == .orderedSame
+                awaitingAppleBatchTrackTitle = isBatchAppleList && isGenericResourceType
                 let isNewOrdinal = current != appleBatchCurrentOrdinal
                 if isNewOrdinal {
                     loopDetector = DownloadLoopGuard.ProgressLoopDetector()
@@ -1928,6 +2068,22 @@ proxy: ""
                     taskDetail = "正在处理 · \(current) / \(total)：\(trackTitle)"
                 }
             }
+        } else if awaitingAppleBatchTrackTitle {
+            awaitingAppleBatchTrackTitle = false
+            if isBatchAppleList,
+               let curIdx = appleBatchTrackIndex,
+               var job = downloadJob,
+               job.entries.indices.contains(curIdx),
+               let realTitle = DownloadLoopGuard.extractTrackTitleCandidate(from: line) {
+                consumedTrackTitleLine = true
+                job.entries[curIdx].title = realTitle
+                job.updatedAt = Date()
+                downloadJob = job
+                let ord = appleBatchCurrentOrdinal ?? (curIdx + 1)
+                let total = queue ?? job.entries.count
+                taskDetail = "正在处理 · \(ord) / \(total)：\(realTitle)"
+                log("识别曲名 [\(ord)/\(total)]：\(realTitle)")
+            }
         }
         let lowerLine = line.lowercased()
         let activeTrackName: String = {
@@ -1950,7 +2106,7 @@ proxy: ""
                 downloadJob = job
             }
             log("本地已存在，跳过重复下载：\(activeTrackName)")
-        } else if !isTrackHeaderLine, let extracted = DownloadLoopGuard.extractSanitizedError(from: line) {
+        } else if !isTrackHeaderLine, !consumedTrackTitleLine, let extracted = DownloadLoopGuard.extractSanitizedError(from: line) {
             let dedupKey = "\(activeTrackName)|\(extracted.reason)"
             if !isBatchAppleList, jobCurrentIndex != nil {
                 if extracted.isPermanentSkip {
@@ -2232,6 +2388,7 @@ proxy: ""
         appleBatchSameTrackRepeats = 0
         appleBatchTrackError = nil
         appleBatchTrackSkipped = false
+        awaitingAppleBatchTrackTitle = false
         currentSongPermanentSkipReason = nil
         currentSongErrorDetail = nil
         lastLoggedErrorKey = nil
@@ -2269,11 +2426,13 @@ proxy: ""
             let files = await withTaskCancellationHandler(operation: { await scan.value }, onCancel: { scan.cancel() })
             guard session == generation, busy, !Task.isCancelled else { return }
             jobBaseline = files
+            let proxy = configuredProxy()
             runner.start(binaryPath: componentsRoot.appendingPathComponent("amdl").path,
                          workingDirectory: root.path, urls: [url],
                          wrapperLauncherPath: wrapperDir.appendingPathComponent("start-local.sh").path,
                          wrapperURL: URL(string: "http://127.0.0.1:12340")!, quality: quality,
-                         batchFolder: pendingPlaylist?.name) { [weak self] result in
+                         batchFolder: pendingPlaylist?.name,
+                         wrapperProxy: proxy) { [weak self] result in
                 guard let self, self.generation == session else { return }
                 if case .failure(let error) = result { self.fail("下载服务未就绪", error.localizedDescription) }
             }

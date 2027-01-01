@@ -213,6 +213,7 @@ struct BridgeChecks {
         try testPlaylistPreparation()
         try await testReadinessCancellationAndOutput()
         try await testOverseasLoopAndLifecycleRegression()
+        try await testV100FourImprovementsRegression()
         print("PASS: device/import guards; quality/cover persistence; real launch arguments; cancellation; bounded motion/accessibility; config preservation; import path containment; stale readiness and EOF output")
     }
 
@@ -622,7 +623,7 @@ struct BridgeChecks {
         precondition(DownloadLoopGuard.extractSanitizedError(from: "Saving 01. 500 Miles.m4a") == nil)
         precondition(DownloadLoopGuard.extractSanitizedError(from: "Saving 02. Room 404.m4a") == nil)
         precondition(DownloadLoopGuard.extractSanitizedError(from: "WARN RESTY HTTP 403 Forbidden")?.isPermanentSkip == false)
-        precondition(DownloadLoopGuard.extractSanitizedError(from: "HTTP/1.1 500 Internal Server Error")?.reason.contains("HTTP 5xx") == true)
+        precondition(DownloadLoopGuard.extractSanitizedError(from: "HTTP/1.1 500 Internal Server Error")?.reason.contains("HTTP 500") == true)
         precondition(DownloadLoopGuard.extractSanitizedError(from: "request failed with status=404")?.reason.contains("HTTP 404") == true)
         precondition(DownloadLoopGuard.extractSanitizedError(from: "error code 429 rate limited")?.reason.contains("HTTP 429") == true)
         precondition(DownloadLoopGuard.extractSanitizedError(from: "Track not available in au")?.isPermanentSkip == true)
@@ -797,5 +798,116 @@ struct BridgeChecks {
         }
 
         print("PASS: v9.9 overseas API loop guard, mux failure guard, tmp cleanup, log persistence, and healthy download regression")
+    }
+
+    /// v10.0 regression suite covering all four approved improvements:
+    /// 1) Sub-endpoint + real status code in sanitized error logs (zero secret leakage)
+    /// 2) Installed component pack version self-check (components-6)
+    /// 3) config.yaml proxy passthrough to wrapper-lite (and unchanged no-proxy path)
+    /// 4) Real track title capture on the line after `Track N of M: songs` (with safe fallback)
+    @MainActor
+    static func testV100FourImprovementsRegression() async throws {
+        // 1) Sub-endpoint + real status code + secret redaction
+        let key500 = DownloadLoopGuard.extractSanitizedError(from: "lite-server /key returned HTTP 500 Internal Server Error")
+        precondition(key500?.reason.contains("HTTP 500 @ /key") == true, "Missing HTTP 500 @ /key: \(String(describing: key500))")
+        let m3u8502 = DownloadLoopGuard.extractSanitizedError(from: "lite-server /m3u8 returned code=502 Bad Gateway")
+        precondition(m3u8502?.reason.contains("HTTP 502 @ /m3u8") == true, "Missing HTTP 502 @ /m3u8: \(String(describing: m3u8502))")
+        let lic403 = DownloadLoopGuard.extractSanitizedError(from: "lite-server /license returned status=403 Forbidden")
+        precondition(lic403?.reason.contains("HTTP 403 @ /license") == true, "Missing HTTP 403 @ /license: \(String(describing: lic403))")
+        let secretKey = DownloadLoopGuard.extractSanitizedError(from: "ERROR /key media-user-token=TOP_SECRET_XYZ 500")
+        precondition(secretKey?.reason.contains("@ /key") == true && secretKey?.reason.contains("TOP_SECRET_XYZ") == false)
+
+        let manager = FileManager.default
+        let base = manager.temporaryDirectory.appendingPathComponent("MusicBridgeV100-\(UUID())", isDirectory: true)
+        try manager.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: base) }
+
+        // 2) Component version self-check
+        let compDir = base.appendingPathComponent("comp", isDirectory: true)
+        try manager.createDirectory(at: compDir, withIntermediateDirectories: true)
+        let missingMarker = BridgeModel.checkComponentVersion(in: compDir)
+        precondition(missingMarker.installed == nil && missingMarker.outdated == true)
+        try "components-5\n".write(to: BridgeModel.componentVersionFile(in: compDir), atomically: true, encoding: .utf8)
+        let staleMarker = BridgeModel.checkComponentVersion(in: compDir)
+        precondition(staleMarker.installed == "components-5" && staleMarker.outdated == true)
+        try (BridgeModel.expectedComponentPackVersion + "\n").write(to: BridgeModel.componentVersionFile(in: compDir), atomically: true, encoding: .utf8)
+        let freshMarker = BridgeModel.checkComponentVersion(in: compDir)
+        precondition(freshMarker.installed == "components-6" && freshMarker.outdated == false)
+
+        // 3) Proxy config parsing, loopback->SLIRP rewrite, credential stripping, and launch spec
+        precondition(DownloadLoopGuard.configProxy(from: "proxy: \"\"\n") == nil)
+        precondition(DownloadLoopGuard.configProxy(from: "proxy: \"http://127.0.0.1:7890\"\n") == "http://127.0.0.1:7890")
+        precondition(DownloadLoopGuard.guestProxyURL(from: "http://127.0.0.1:7890") == "http://10.0.2.2:7890")
+        precondition(DownloadLoopGuard.guestProxyURL(from: "socks5://localhost:1080") == "socks5://10.0.2.2:1080")
+        precondition(DownloadLoopGuard.guestProxyURL(from: "http://192.168.1.5:7890") == "http://192.168.1.5:7890")
+        let safeProxy = DownloadLoopGuard.sanitizedProxySummary("http://alice:s3cr3t@127.0.0.1:7890")
+        precondition(safeProxy == "http://127.0.0.1:7890" && !safeProxy.contains("s3cr3t"))
+
+        let wrapDir = base.appendingPathComponent("wrapper", isDirectory: true)
+        try manager.createDirectory(at: wrapDir, withIntermediateDirectories: true)
+        let startScript = wrapDir.appendingPathComponent("start-local.sh")
+        try "#!/bin/zsh\n".write(to: startScript, atomically: true, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: startScript.path)
+        let noProxySpec = DownloaderRunner.wrapperLaunchSpec(launcherPath: startScript.path, proxy: nil)
+        precondition(noProxySpec.executable == "/bin/zsh" && noProxySpec.arguments == [startScript.path])
+        let fallbackProxySpec = DownloaderRunner.wrapperLaunchSpec(launcherPath: startScript.path, proxy: "http://192.168.1.5:7890")
+        precondition(fallbackProxySpec.executable == "/bin/zsh" && fallbackProxySpec.arguments == [startScript.path, "--proxy", "http://192.168.1.5:7890"])
+        let fakeQemu = wrapDir.appendingPathComponent("wrapper-lite-qemu")
+        try "#!/bin/sh\n".write(to: fakeQemu, atomically: true, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeQemu.path)
+        let qemuProxySpec = DownloaderRunner.wrapperLaunchSpec(launcherPath: startScript.path, proxy: "http://127.0.0.1:7890")
+        precondition(qemuProxySpec.executable == fakeQemu.path && qemuProxySpec.arguments == ["--accel", "tcg", "--proxy", "http://10.0.2.2:7890"])
+
+        // 4) Real track title capture (unit + end-to-end mock amdl)
+        precondition(DownloadLoopGuard.extractTrackTitleCandidate(from: "09. Iconic (feat. Chance The Rapper & Mike Tyson)") == "Iconic (feat. Chance The Rapper & Mike Tyson)")
+        precondition(DownloadLoopGuard.extractTrackTitleCandidate(from: "01. 09") == "09")
+        precondition(DownloadLoopGuard.extractTrackTitleCandidate(from: "16-bit / 44100 Hz") == nil)
+        precondition(DownloadLoopGuard.extractTrackTitleCandidate(from: "Decrypting... 10%") == nil)
+        precondition(DownloadLoopGuard.extractTrackTitleCandidate(from: "lite-server /key returned HTTP 500") == nil)
+        precondition(DownloadLoopGuard.extractTrackTitleCandidate(from: "songs") == nil)
+
+        let envRoot = base.appendingPathComponent("title-root", isDirectory: true)
+        let envComp = base.appendingPathComponent("title-comp", isDirectory: true)
+        try manager.createDirectory(at: envRoot, withIntermediateDirectories: true)
+        try manager.createDirectory(at: envComp, withIntermediateDirectories: true)
+        let mockAmdl = envComp.appendingPathComponent("amdl")
+        let script = """
+        #!/bin/sh
+        echo "Track 1 of 2: songs"
+        echo "01. Iconic (Live)"
+        echo "24-bit / 48000 Hz"
+        echo "lite-server /key returned HTTP 500 Internal Server Error"
+        echo "Decryption failed"
+        echo "Track 2 of 2: songs"
+        echo "lite-server /m3u8 returned HTTP 502 Bad Gateway"
+        exit 1
+        """
+        try script.write(to: mockAmdl, atomically: true, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockAmdl.path)
+        let suite = "MusicBridgeV100.\(UUID().uuidString)"
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        prefs.set("au", forKey: "appleAccountStorefront")
+        let runner = DownloaderRunner(statusProbe: { _, cb in cb(.success(())) })
+        let model = BridgeModel(root: envRoot, preferences: prefs, deviceProvider: { [] },
+                                monitorDevices: false, componentsRoot: envComp, runner: runner)
+        defer { model.shutdown() }
+        model.source = "https://music.apple.com/au/album/test/6851317781"
+        model.startOrStop()
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline && model.busy {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        precondition(!model.busy && model.failed)
+        let entries = model.currentJob?.entries ?? []
+        precondition(entries.count == 2, "Expected 2 album entries, got \(entries.count)")
+        precondition(entries[0].title == "Iconic (Live)", "Expected real title for track 1, got \(entries[0].title)")
+        precondition(entries[1].title == "第 2 首", "Expected safe fallback title for track 2, got \(entries[1].title)")
+        let joinedLogs = model.logs.joined(separator: "\n")
+        precondition(joinedLogs.contains("识别曲名 [1/2]：Iconic (Live)"), "Logs missing captured real track title: \(joinedLogs)")
+        precondition(joinedLogs.contains("HTTP 500 @ /key"), "Logs missing HTTP 500 @ /key: \(joinedLogs)")
+        precondition(joinedLogs.contains("HTTP 502 @ /m3u8"), "Logs missing HTTP 502 @ /m3u8: \(joinedLogs)")
+
+        print("PASS: v10.0 sub-endpoint+status logs, component version self-check, proxy passthrough, and real track title capture")
     }
 }

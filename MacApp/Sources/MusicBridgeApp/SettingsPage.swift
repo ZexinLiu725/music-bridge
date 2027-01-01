@@ -481,9 +481,11 @@ struct SettingsPage: View {
                     title: "运行组件包",
                     subtitle: model.componentsMissing
                         ? "尚未备齐运行组件，点击右侧按钮将自动下载并校验完整性。"
-                        : "组件已就绪；如遇服务更新或密钥轮换，可随时重新安装最新组件包。"
+                        : (model.componentsOutdated
+                           ? "当前组件版本（\(model.installedComponentVersion ?? "未知/旧版")）与预期（\(BridgeModel.expectedComponentPackVersion)）不一致，建议点击右侧一键重装。"
+                           : "组件已就绪（\(BridgeModel.expectedComponentPackVersion)）；如遇服务更新或密钥轮换，可随时重新安装最新组件包。")
                 ) {
-                    Button(model.provisioning ? "正在备齐…" : (model.componentsMissing ? "一键备齐组件" : "重新安装组件")) {
+                    Button(model.provisioning ? "正在备齐…" : (model.componentsMissing ? "一键备齐组件" : (model.componentsOutdated ? "一键更新组件" : "重新安装组件"))) {
                         model.provisionComponents()
                     }
                     .buttonStyle(MBSecondaryButtonStyle())
@@ -496,8 +498,16 @@ struct SettingsPage: View {
                 .padding(.top, 6)
 
             VStack(spacing: 0) {
-                MBFormRow(title: "下载引擎（amdl + wrapper）", subtitle: "由组件包自动配置") {
-                    MBStatusPill(text: model.componentsMissing ? "缺失" : "就绪", tone: model.componentsMissing ? .danger : .success)
+                MBFormRow(
+                    title: "下载引擎（amdl + wrapper）",
+                    subtitle: model.componentsOutdated
+                        ? "已安装版本：\(model.installedComponentVersion ?? "未知/旧版") · 预期：\(BridgeModel.expectedComponentPackVersion)"
+                        : "由组件包自动配置（\(model.installedComponentVersion ?? BridgeModel.expectedComponentPackVersion)）"
+                ) {
+                    MBStatusPill(
+                        text: model.componentsMissing ? "缺失" : (model.componentsOutdated ? "需更新" : "就绪"),
+                        tone: model.componentsMissing ? .danger : (model.componentsOutdated ? .warning : .success)
+                    )
                 }
                 MBHairline()
                 MBFormRow(title: "原生曲库脚本（native_library.cjs）", subtitle: "随应用内置分发") {
