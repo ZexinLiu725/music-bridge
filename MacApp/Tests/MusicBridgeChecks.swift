@@ -215,6 +215,7 @@ struct BridgeChecks {
         try await testOverseasLoopAndLifecycleRegression()
         try await testV100FourImprovementsRegression()
         try testV101PodkitInstallAndIntegrityRegression()
+        try await testV102LoginRaceAndFalseSessionRegression()
         print("PASS: device/import guards; quality/cover persistence; real launch arguments; cancellation; bounded motion/accessibility; config preservation; import path containment; stale readiness and EOF output")
     }
 
@@ -976,5 +977,140 @@ struct BridgeChecks {
                      && healthyIntegrity.outdated == false)
 
         print("PASS: v10.1 podkit-arm64/x64 architecture install, explicit missing-binary failure, and podkit integrity self-check")
+    }
+
+    /// v10.2 regression suite:
+    /// 1) Active `.login-session.active` lock blocks background wrapper startup
+    /// 2) Failed login script (`status=failed`) never reports success
+    /// 3) Unchanged `data.img` fingerprint never reports completion even when `/status` is ready
+    /// 4) All-three-pass (ok script + updated data.img + ready status with region) succeeds
+    /// 5) Consecutive HTTP 500 @ /key or /lyrics triggers re-login guidance
+    /// 6) `purgeLoginSessionFiles` clears login disk/markers while preserving music library & config
+    @MainActor
+    static func testV102LoginRaceAndFalseSessionRegression() async throws {
+        let manager = FileManager.default
+        let base = manager.temporaryDirectory.appendingPathComponent("MusicBridgeV102-\(UUID())", isDirectory: true)
+        try manager.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: base) }
+
+        let wrapperDir = base.appendingPathComponent("wrapper", isDirectory: true)
+        let qemuDir = wrapperDir.appendingPathComponent("qemu", isDirectory: true)
+        try manager.createDirectory(at: qemuDir, withIntermediateDirectories: true)
+
+        // 1) Active login lock blocks background wrapper startup
+        precondition(BridgeModel.canStartBackgroundWrapper(in: wrapperDir) == true)
+        let activeFile = BridgeModel.loginSessionActiveFile(in: wrapperDir)
+        try "1700000000\n".write(to: activeFile, atomically: true, encoding: .utf8)
+        precondition(BridgeModel.canStartBackgroundWrapper(in: wrapperDir) == false,
+                     "Background wrapper must NOT start while .login-session.active is present")
+        try manager.removeItem(at: activeFile)
+        precondition(BridgeModel.canStartBackgroundWrapper(in: wrapperDir) == true)
+
+        // 2) Script failure must never report success even if data.img changed and /status is ready
+        let dataImg = qemuDir.appendingPathComponent("data.img")
+        try Data("old-disk-content".utf8).write(to: dataImg)
+        let beforeFP = BridgeModel.dataDiskFingerprint(at: dataImg)
+        precondition(beforeFP != nil)
+        try Data("new-disk-content-updated".utf8).write(to: dataImg)
+        let afterFP = BridgeModel.dataDiskFingerprint(at: dataImg)
+        precondition(afterFP != nil && afterFP != beforeFP)
+
+        let failedScript = BridgeModel.evaluateLoginOutcome(
+            scriptResult: "status=failed\nreason=二次验证超时（超过 60 秒未输入验证码）\n",
+            beforeFingerprint: beforeFP,
+            afterFingerprint: afterFP,
+            statusReady: true,
+            regions: ["us"]
+        )
+        if case .failure(.scriptFailed(let msg)) = failedScript {
+            precondition(msg.contains("二次验证超时"))
+        } else {
+            preconditionFailure("Failed login script must not succeed: \(failedScript)")
+        }
+
+        // 3) Unchanged data.img must never report completion even if /status returns code==0 + regions
+        let unchangedDisk = BridgeModel.evaluateLoginOutcome(
+            scriptResult: "status=ok\n",
+            beforeFingerprint: beforeFP,
+            afterFingerprint: beforeFP,
+            statusReady: true,
+            regions: ["us"]
+        )
+        precondition(unchangedDisk == .failure(.dataDiskUnchanged),
+                     "Unchanged data.img must fail verification: \(unchangedDisk)")
+
+        // Missing region must also fail
+        let missingRegion = BridgeModel.evaluateLoginOutcome(
+            scriptResult: "status=ok\n",
+            beforeFingerprint: beforeFP,
+            afterFingerprint: afterFP,
+            statusReady: true,
+            regions: []
+        )
+        precondition(missingRegion == .failure(.missingRegion))
+
+        // 4) All three checks passing succeeds with lowercase storefront
+        let okOutcome = BridgeModel.evaluateLoginOutcome(
+            scriptResult: "status=ok\n",
+            beforeFingerprint: beforeFP,
+            afterFingerprint: afterFP,
+            statusReady: true,
+            regions: ["US"]
+        )
+        precondition(okOutcome == .success("us"), "Expected valid US login outcome: \(okOutcome)")
+
+        // 5) Consecutive HTTP 500 @ /key or /lyrics surfaces re-login guidance
+        let envRoot = base.appendingPathComponent("relogin-root", isDirectory: true)
+        let envComp = base.appendingPathComponent("relogin-comp", isDirectory: true)
+        try manager.createDirectory(at: envRoot, withIntermediateDirectories: true)
+        try manager.createDirectory(at: envComp, withIntermediateDirectories: true)
+        let mockAmdl = envComp.appendingPathComponent("amdl")
+        let mockScript = """
+        #!/bin/sh
+        echo "Track 1 of 2: songs"
+        echo "01. First Track"
+        echo "lite-server /lyrics returned HTTP 500 Internal Server Error"
+        echo "lite-server /key returned HTTP 500 Internal Server Error"
+        echo "Decryption failed"
+        exit 1
+        """
+        try mockScript.write(to: mockAmdl, atomically: true, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockAmdl.path)
+        let suite = "MusicBridgeV102.\(UUID().uuidString)"
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        prefs.set("au", forKey: "appleAccountStorefront")
+        let runner = DownloaderRunner(statusProbe: { _, cb in cb(.success(())) })
+        let model = BridgeModel(root: envRoot, preferences: prefs, deviceProvider: { [] },
+                                monitorDevices: false, componentsRoot: envComp, runner: runner)
+        defer { model.shutdown() }
+        model.source = "https://music.apple.com/au/album/test/6851317781"
+        model.startOrStop()
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline && model.busy {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        precondition(!model.busy && model.failed)
+        let logsText = model.logs.joined(separator: "\n")
+        precondition(logsText.contains("登录会话可能已失效") && logsText.contains("重新登录"),
+                     "Consecutive /lyrics + /key 500 must prompt re-login: \(logsText)")
+        precondition(model.appleLoginNote?.contains("登录会话可能已失效") == true,
+                     "appleLoginNote should carry re-login guidance: \(String(describing: model.appleLoginNote))")
+
+        // 6) purgeLoginSessionFiles clears login disk & markers without touching library/config
+        let musicDir = base.appendingPathComponent("AM-DL downloads", isDirectory: true)
+        try manager.createDirectory(at: musicDir, withIntermediateDirectories: true)
+        let songFile = musicDir.appendingPathComponent("keep.m4a")
+        let cfgFile = base.appendingPathComponent("config.yaml")
+        try Data("audio".utf8).write(to: songFile)
+        try "storefront: \"us\"\n".write(to: cfgFile, atomically: true, encoding: .utf8)
+        try "status=ok\n".write(to: BridgeModel.loginSessionResultFile(in: wrapperDir), atomically: true, encoding: .utf8)
+        BridgeModel.purgeLoginSessionFiles(in: wrapperDir)
+        precondition(!manager.fileExists(atPath: dataImg.path))
+        precondition(!manager.fileExists(atPath: BridgeModel.loginSessionResultFile(in: wrapperDir).path))
+        precondition(manager.fileExists(atPath: songFile.path) && manager.fileExists(atPath: cfgFile.path),
+                     "purgeLoginSessionFiles must never touch user library or config.yaml")
+
+        print("PASS: v10.2 login lock guard, script/disk/status triple verification, consecutive 500 relogin hint, and safe logout purge")
     }
 }

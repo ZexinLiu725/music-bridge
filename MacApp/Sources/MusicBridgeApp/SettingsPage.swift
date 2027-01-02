@@ -203,10 +203,24 @@ struct SettingsPage: View {
                     HStack(spacing: 8) {
                         Button("检查状态") { Task { await model.checkService() } }
                             .buttonStyle(MBSecondaryButtonStyle())
-                            .disabled(model.checkingService)
+                            .disabled(model.checkingService || model.clearingAppleLogin)
                         Button("登录 Apple 账号") { model.openAppleLogin() }
                             .buttonStyle(MBPrimaryButtonStyle(height: 30, horizontalPadding: 13))
+                            .disabled(model.clearingAppleLogin)
                     }
+                }
+
+                MBHairline()
+
+                MBFormRow(
+                    title: "退出登录 / 清除登录数据",
+                    subtitle: "清除本地 Apple 登录盘与会话缓存以彻底切换账号或修复假会话；已下载曲库与配置均保留。"
+                ) {
+                    Button(model.clearingAppleLogin ? "正在清除…" : "清除登录数据") {
+                        model.clearAppleLoginData()
+                    }
+                    .buttonStyle(MBSecondaryButtonStyle())
+                    .disabled(model.clearingAppleLogin || model.busy || model.importing)
                 }
 
                 if let note = model.appleLoginNote {

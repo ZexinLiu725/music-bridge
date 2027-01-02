@@ -371,6 +371,13 @@ enum DownloadLoopGuard {
         return nil
     }
 
+    static func isWrapperSession500Error(_ reason: String) -> Bool {
+        let lower = reason.lowercased()
+        let isServerErr = lower.contains("http 500") || lower.contains("http 502") || lower.contains("http 503")
+        let isAuthEndpoint = lower.contains("@ /key") || lower.contains("@ /lyrics") || lower.contains("@ /license")
+        return isServerErr && isAuthEndpoint
+    }
+
     static func isTemporaryDownloadArtifact(_ url: URL) -> Bool {
         let name = url.lastPathComponent.lowercased()
         if name.contains(".tmp-") || name.hasSuffix(".tmp") || name.hasSuffix(".part") {
@@ -651,6 +658,7 @@ final class BridgeModel: ObservableObject {
     private var lastLoggedErrorKey: String?
     private var currentSongAlreadyExists = false
     private var consecutiveHardFailures = 0
+    private var consecutiveWrapperSession500Count = 0
     private var jobBaseline: [URL: FileSignature] = [:]
     private var songWatchdog: Task<Void, Never>?
     private var appleLoginPoll: Task<Void, Never>?
@@ -1207,7 +1215,8 @@ final class BridgeModel: ObservableObject {
     }
 
     private func warmupWrapperInBackground() {
-        guard wrapperWarmupTask == nil, !shutDown, !componentsMissing, dataDiskValid() else { return }
+        guard wrapperWarmupTask == nil, !shutDown, !componentsMissing, dataDiskValid(),
+              Self.canStartBackgroundWrapper(in: wrapperDir) else { return }
         wrapperStarting = true
         ensureAppleServiceRunning()
         wrapperWarmupTask = Task { [weak self] in
@@ -1297,11 +1306,194 @@ final class BridgeModel: ObservableObject {
         pkill.waitUntilExit()
     }
 
+    enum LoginVerificationError: LocalizedError, Equatable {
+        case scriptFailed(String)
+        case dataDiskUnchanged
+        case serviceNotReady
+        case missingRegion
+
+        var errorDescription: String? {
+            switch self {
+            case .scriptFailed(let detail):
+                return detail.isEmpty ? "登录窗口执行未成功" : detail
+            case .dataDiskUnchanged:
+                return "未检测到登录数据盘有新写入（可能未完成密码或二次验证）"
+            case .serviceNotReady:
+                return "本地下载服务未就绪（/status 未返回成功）"
+            case .missingRegion:
+                return "本地下载服务未返回有效账号地区信息"
+            }
+        }
+    }
+
+    nonisolated static func loginSessionActiveFile(in wrapperDir: URL) -> URL {
+        wrapperDir.appendingPathComponent(".login-session.active")
+    }
+
+    nonisolated static func loginSessionResultFile(in wrapperDir: URL) -> URL {
+        wrapperDir.appendingPathComponent(".login-session.result")
+    }
+
+    nonisolated static func loginSessionLogFile(in wrapperDir: URL) -> URL {
+        wrapperDir.appendingPathComponent(".login-session.log")
+    }
+
+    /// Returns true while an interactive Apple login session is active in Terminal.
+    /// Automatically expires stale markers older than `maxAge` (default 30 min) so
+    /// a force-closed Terminal window never permanently blocks background service startup.
+    nonisolated static func isLoginSessionActive(in wrapperDir: URL, maxAge: TimeInterval = 1800) -> Bool {
+        let marker = loginSessionActiveFile(in: wrapperDir)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: marker.path) else { return false }
+        if let attrs = try? fm.attributesOfItem(atPath: marker.path),
+           let modDate = attrs[.modificationDate] as? Date,
+           Date().timeIntervalSince(modDate) > maxAge {
+            try? fm.removeItem(at: marker)
+            return false
+        }
+        return true
+    }
+
+    nonisolated static func canStartBackgroundWrapper(in wrapperDir: URL) -> Bool {
+        !isLoginSessionActive(in: wrapperDir)
+    }
+
+    nonisolated static func dataDiskFingerprint(at url: URL) -> String? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path),
+              let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber,
+              let mtime = attrs[.modificationDate] as? Date,
+              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try? handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return "\(size.int64Value)|\(Int64(mtime.timeIntervalSince1970))|\(digest)"
+    }
+
+    /// Verifies that an Apple login truly succeeded:
+    /// 1) The login script did not report failure;
+    /// 2) `qemu/data.img` was genuinely written/updated during the login session;
+    /// 3) `/status` reported `code == 0` with at least one valid 2-letter storefront region.
+    nonisolated static func evaluateLoginOutcome(
+        scriptResult: String?,
+        beforeFingerprint: String?,
+        afterFingerprint: String?,
+        statusReady: Bool,
+        regions: [String]
+    ) -> Result<String, LoginVerificationError> {
+        if let scriptResult {
+            let lines = scriptResult.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if lines.contains(where: { $0.lowercased().hasPrefix("status=failed") }) {
+                let reason = lines.first(where: { $0.lowercased().hasPrefix("reason=") })
+                    .map { String($0.dropFirst("reason=".count)).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+                return .failure(.scriptFailed(reason))
+            }
+        }
+        guard let afterFingerprint, !afterFingerprint.isEmpty, afterFingerprint != beforeFingerprint else {
+            return .failure(.dataDiskUnchanged)
+        }
+        guard statusReady else {
+            return .failure(.serviceNotReady)
+        }
+        let validRegion = regions
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .first(where: { $0.count == 2 && $0.allSatisfy(\.isLetter) })
+        guard let region = validRegion else {
+            return .failure(.missingRegion)
+        }
+        return .success(region)
+    }
+
+    /// Removes only Apple login disk & session markers inside `wrapperDir`,
+    /// never touching downloaded audio libraries or user config.yaml.
+    nonisolated static func purgeLoginSessionFiles(in wrapperDir: URL) {
+        let fm = FileManager.default
+        let targets = [
+            wrapperDir.appendingPathComponent("qemu/data.img"),
+            wrapperDir.appendingPathComponent("qemu/data.img.previous"),
+            loginSessionActiveFile(in: wrapperDir),
+            loginSessionResultFile(in: wrapperDir),
+            loginSessionLogFile(in: wrapperDir)
+        ]
+        for target in targets where fm.fileExists(atPath: target.path) {
+            try? fm.removeItem(at: target)
+        }
+    }
+
+    @Published private(set) var clearingAppleLogin = false
+
+    /// Signs out of the local Apple download service by wiping `qemu/data.img`
+    /// and cached storefront state, then installing a fresh blank ext4 data disk
+    /// so the user can sign in cleanly without re-downloading the 157 MB pack.
+    /// Downloaded music and config.yaml are never touched.
+    func clearAppleLoginData() {
+        guard !clearingAppleLogin, !busy, !importing else { return }
+        clearingAppleLogin = true
+        appleLoginPoll?.cancel()
+        wrapperWarmupTask?.cancel()
+        stopAppleServiceForLogin()
+        Self.purgeLoginSessionFiles(in: wrapperDir)
+        wrapperReady = false
+        wrapperStarting = false
+        accountStorefront = nil
+        appleServiceSeenReady = false
+        preferences.removeObject(forKey: "appleAccountStorefront")
+        preferences.removeObject(forKey: "appleServiceWasReady")
+        connectionDetail = "已清除登录数据，正在重置空白登录盘…"
+        appleLoginNote = "已清除本地 Apple 登录数据（已下载曲库与配置均保留），正在重置空白登录盘…"
+        log("已退出 Apple 登录并清除本地登录数据盘与会话缓存（曲库与配置保留）。")
+        let targetWrapper = wrapperDir
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.installBlankDataDisk(into: targetWrapper)
+                self.clearingAppleLogin = false
+                self.connectionDetail = "已退出登录；点击「登录 Apple 账号」重新授权"
+                self.appleLoginNote = "登录数据已清除且空白登录盘已就绪，现在可以点击「登录 Apple 账号」重新登录。"
+                self.log("空白登录盘已重置就绪，可重新登录 Apple 账号。")
+                await self.checkService()
+            } catch {
+                self.clearingAppleLogin = false
+                self.connectionDetail = "已清除旧登录数据；重置空白盘失败"
+                self.appleLoginNote = "已清除旧登录数据，但空白登录盘重置失败（\(error.localizedDescription)）。可点「重新安装组件」补齐。"
+                self.log("空白登录盘重置失败：\(error.localizedDescription)")
+                await self.checkService()
+            }
+        }
+    }
+
+    private func installBlankDataDisk(into targetWrapper: URL) async throws {
+        let fm = FileManager.default
+        let diskURL = URL(string: "https://github.com/ZexinLiu725/music-bridge/releases/download/data-disk-1/data-blank-ext4.img")!
+        let expectedDiskSHA256 = "e0dae2a6949cf215aec143a896fc9dcb3b6c6c923f68327056f6799b2fcc9abb"
+        let (diskDownloaded, diskResponse) = try await URLSession.shared.download(from: diskURL)
+        guard (diskResponse as? HTTPURLResponse)?.statusCode == 200 else {
+            throw NSError(domain: "MusicBridge", code: 6, userInfo: [NSLocalizedDescriptionKey: "空白登录数据盘下载失败（服务器没有返回文件）"])
+        }
+        let diskDigest = try sha256Hex(of: diskDownloaded)
+        guard diskDigest == expectedDiskSHA256 else {
+            throw NSError(domain: "MusicBridge", code: 7, userInfo: [NSLocalizedDescriptionKey: "空白登录数据盘校验不通过，已放弃安装"])
+        }
+        let qemuDir = targetWrapper.appendingPathComponent("qemu", isDirectory: true)
+        try fm.createDirectory(at: qemuDir, withIntermediateDirectories: true)
+        let blank = qemuDir.appendingPathComponent("data.img")
+        if fm.fileExists(atPath: blank.path) { try fm.removeItem(at: blank) }
+        try fm.moveItem(at: diskDownloaded, to: blank)
+    }
+
     /// Opens a Terminal window running the wrapper's interactive login
     /// script: Apple ID, password and any 2FA code are typed into the
     /// terminal and go only to Apple — the app never sees or stores
-    /// them. A poll then starts the local service and watches /status
-    /// until the fresh login reports ready.
+    /// them. While `.login-session.active` is present, no background
+    /// wrapper VM may start (preventing data.img write-lock / port 12340 races).
+    /// After the Terminal login finishes, the poll verifies script exit,
+    /// fresh `data.img` write, and `/status` readiness with a valid region.
     func openAppleLogin() {
         guard FileManager.default.fileExists(atPath: wrapperDir.appendingPathComponent("login-local.sh").path) else {
             appleLoginNote = "没找到登录组件：先到设置页点「一键备齐组件」，等它装好再回来点登录。"
@@ -1313,58 +1505,140 @@ final class BridgeModel: ObservableObject {
             fail("登录数据盘还没备好", "先到设置页点「一键备齐组件」，装好后回来点登录。")
             return
         }
+        appleLoginPoll?.cancel()
+        wrapperWarmupTask?.cancel()
         stopAppleServiceForLogin()
+        wrapperReady = false
+        wrapperStarting = false
+
+        let activeMarker = Self.loginSessionActiveFile(in: wrapperDir)
+        let resultMarker = Self.loginSessionResultFile(in: wrapperDir)
+        let logFile = Self.loginSessionLogFile(in: wrapperDir)
+        let dataDiskURL = wrapperDir.appendingPathComponent("qemu/data.img")
+        let beforeFingerprint = Self.dataDiskFingerprint(at: dataDiskURL)
+        try? FileManager.default.removeItem(at: resultMarker)
+        try? FileManager.default.removeItem(at: logFile)
+        try? "\(Int(Date().timeIntervalSince1970))\n".write(to: activeMarker, atomically: true, encoding: .utf8)
+
         let commandURL = wrapperDir.appendingPathComponent("login-apple.command")
         let script = """
         #!/bin/zsh
         cd "\(wrapperDir.path)"
+        ACTIVE_FILE=".login-session.active"
+        RESULT_FILE=".login-session.result"
+        LOG_FILE=".login-session.log"
+        cleanup() {
+          rm -f "$ACTIVE_FILE"
+        }
+        trap cleanup EXIT
+        rm -f "$RESULT_FILE" "$LOG_FILE"
         echo "接下来在这个窗口里完成 Apple 登录，一共三步："
         echo "1）输入 Apple ID，按回车；"
         echo "2）输入密码，按回车（输密码时屏幕上不会显示字符，这是正常的）；"
-        echo "3）如果 Apple 要二次验证，把受信任设备或手机短信收到的验证码输入这里，按回车。"
+        echo "3）如果 Apple 要二次验证，把受信任设备或手机短信收到的验证码输入这里，按回车（请在 60 秒内输入）。"
         echo ""
-        ./login-local.sh
+        ./login-local.sh 2>&1 | tee "$LOG_FILE"
+        LOGIN_EXIT=${pipestatus[1]}
+        FAIL_REASON=""
+        if [[ "$LOGIN_EXIT" -ne 0 ]]; then
+          FAIL_REASON="登录进程异常退出（代码 $LOGIN_EXIT）"
+        elif grep -Eiq 'Failed to get "write" lock|host forwarding|Address already in use' "$LOG_FILE"; then
+          FAIL_REASON="本地登录服务端口或数据盘被占用，请关闭残留服务后重试"
+        elif grep -Eiq '2FA code timeout' "$LOG_FILE"; then
+          FAIL_REASON="二次验证超时（超过 60 秒未输入验证码）"
+        elif grep -Eiq 'auth failed|invalid password|incorrect password|LOGIN_DENIED|failed to cache account info|data disk mount failed' "$LOG_FILE"; then
+          FAIL_REASON="Apple 账号验证未通过（请检查账号、密码、验证码或网络）"
+        fi
         echo ""
-        echo "登录流程结束。回到 Music Bridge，状态变绿就能开始下载；这个窗口可以关掉。"
+        if [[ -n "$FAIL_REASON" ]]; then
+          printf "status=failed\\nreason=%s\\n" "$FAIL_REASON" > "$RESULT_FILE"
+          echo "❌ 登录未成功：$FAIL_REASON"
+          echo "请核对上方输出后重新在 Music Bridge 中点击「登录 Apple 账号」重试。"
+        else
+          printf "status=ok\\n" > "$RESULT_FILE"
+          echo "✅ 登录步骤已提交，请回到 Music Bridge 等待本地会话核验通过。"
+        fi
         """
         do {
             try script.write(to: commandURL, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: commandURL.path)
         } catch {
+            try? FileManager.default.removeItem(at: activeMarker)
             appleLoginNote = "登录脚本创建失败：\(error.localizedDescription)"
             fail("登录窗口没能打开", error.localizedDescription)
             return
         }
         guard NSWorkspace.shared.open(commandURL) else {
+            try? FileManager.default.removeItem(at: activeMarker)
             appleLoginNote = "登录窗口没能打开。重启软件后再点一次「登录 Apple 账号」。"
             fail("登录窗口没能打开", "系统未能打开 login-apple.command。")
             return
         }
-        appleLoginNote = "登录窗口已打开：在那个窗口里输 Apple ID 和密码（输密码时屏幕不显示字符，是正常的）；如果 Apple 要二次验证，验证码会发到该账号的受信任设备或绑定手机号，把它输回那个窗口就行。完成后回到这里，状态会自动变绿。"
-        log("已打开登录窗口：在窗口里输入 Apple ID、密码和验证码，完成后回到这里。")
-        appleLoginPoll?.cancel()
+        appleLoginNote = "登录窗口已打开：在那个窗口里输 Apple ID 和密码（输密码时屏幕不显示字符，是正常的）；若需二次验证，请在 60 秒内把验证码输回窗口。登录期间后台服务已暂停以防冲突，完成后这里会自动核验。"
+        log("已打开登录窗口（已锁定后台服务避免抢占 data.img 与 12340 端口）；等待完成账号与二次验证。")
+        let currentWrapperDir = wrapperDir
         appleLoginPoll = Task { [weak self] in
-            // The probe alone can never turn the light green: after the
-            // login VM exits, nothing else starts the download service
-            // until a download begins. ensureAppleServiceRunning() is a
-            // no-op while any wrapper VM (the login one included) is up,
-            // so calling it on every pass is safe; once the login lands
-            // it starts the service and the probe sees it come ready.
-            // 180 passes ≈ 15 minutes: typing an Apple ID, password and
-            // a 2FA code regularly outlasted the old 60-pass window.
-            for _ in 0..<180 {
+            // Phase 1: Wait strictly until the Terminal login script exits
+            // (`.login-session.active` is removed). NEVER start background wrapper during Phase 1.
+            for _ in 0..<360 {
                 guard let self, !Task.isCancelled, !self.shutDown else { return }
-                self.ensureAppleServiceRunning()
+                if !Self.isLoginSessionActive(in: currentWrapperDir) { break }
+                try? await Task.sleep(for: .seconds(2))
+            }
+            guard let self, !Task.isCancelled, !self.shutDown else { return }
+            if Self.isLoginSessionActive(in: currentWrapperDir) {
+                self.appleLoginNote = "登录窗口等待超时，请确认窗口是否已完成或重新点击「登录 Apple 账号」。"
+                self.log("登录窗口等待超时。")
+                return
+            }
+
+            // Phase 2: Inspect login script result and verify `data.img` actually changed.
+            let scriptResult = try? String(contentsOf: resultMarker, encoding: .utf8)
+            let afterFingerprint = await Task.detached(priority: .utility) {
+                Self.dataDiskFingerprint(at: dataDiskURL)
+            }.value
+            guard !Task.isCancelled, !self.shutDown else { return }
+
+            let precheck = Self.evaluateLoginOutcome(
+                scriptResult: scriptResult,
+                beforeFingerprint: beforeFingerprint,
+                afterFingerprint: afterFingerprint,
+                statusReady: true,
+                regions: ["xx"]
+            )
+            if case .failure(let err) = precheck {
+                let message = "登录未完成：\(err.localizedDescription)。请重新点击「登录 Apple 账号」重试。"
+                self.appleLoginNote = message
+                self.connectionDetail = "登录未完成，请重试"
+                self.log(message)
+                return
+            }
+
+            // Phase 3: Start wrapper-lite cleanly and verify `/status` returns code == 0 + valid region.
+            self.appleLoginNote = "已检测到登录数据写入，正在启动本地服务并核验账号地区…"
+            self.ensureAppleServiceRunning()
+            for _ in 0..<24 {
+                guard !Task.isCancelled, !self.shutDown else { return }
                 await self.checkService()
-                if self.wrapperReady {
+                let regions = self.accountStorefront.map { [$0] } ?? []
+                let verified = Self.evaluateLoginOutcome(
+                    scriptResult: scriptResult,
+                    beforeFingerprint: beforeFingerprint,
+                    afterFingerprint: afterFingerprint,
+                    statusReady: self.wrapperReady,
+                    regions: regions
+                )
+                if case .success(let region) = verified {
                     self.appleLoginNote = nil
-                    self.log("Apple 登录完成，下载服务已就绪。")
+                    self.log("Apple 登录核验通过（\(region.uppercased()) 区），下载服务已就绪。")
                     return
                 }
-                try? await Task.sleep(for: .seconds(5))
+                try? await Task.sleep(for: .seconds(2))
             }
-            self?.appleLoginNote = "还没检测到登录完成；登好之后点「检查状态」，或直接开始下载。"
-            self?.log("还没检测到登录完成；登好之后点「检查状态」，或直接开始下载。")
+            let finalMsg = "登录未确认通过：服务启动后未返回有效授权状态或账号地区。建议点「退出登录 / 清除登录数据」后重新登录。"
+            self.appleLoginNote = finalMsg
+            self.connectionDetail = "登录核验未通过"
+            self.log(finalMsg)
         }
     }
 
@@ -1384,6 +1658,7 @@ final class BridgeModel: ObservableObject {
     }
 
     private func ensureAppleServiceRunning() {
+        guard Self.canStartBackgroundWrapper(in: wrapperDir) else { return }
         if appleServiceProcess?.isRunning == true { return }
         if isWrapperQemuRunning() { return }
         let startScript = wrapperDir.appendingPathComponent("start-local.sh")
@@ -1586,22 +1861,8 @@ final class BridgeModel: ObservableObject {
             // disk fails the mount and the login evaporates when
             // the login VM exits. Install the project's blank ext4
             // disk image instead — formatted, with no account on it.
-            let diskURL = URL(string: "https://github.com/ZexinLiu725/music-bridge/releases/download/data-disk-1/data-blank-ext4.img")!
-            let expectedDiskSHA256 = "e0dae2a6949cf215aec143a896fc9dcb3b6c6c923f68327056f6799b2fcc9abb"
             appleLoginNote = "组件已装好，正在下载空白登录数据盘…"
-            let (diskDownloaded, diskResponse) = try await URLSession.shared.download(from: diskURL)
-            guard (diskResponse as? HTTPURLResponse)?.statusCode == 200 else {
-                throw NSError(domain: "MusicBridge", code: 6, userInfo: [NSLocalizedDescriptionKey: "空白登录数据盘下载失败（服务器没有返回文件）"])
-            }
-            let diskDigest = try sha256Hex(of: diskDownloaded)
-            guard diskDigest == expectedDiskSHA256 else {
-                throw NSError(domain: "MusicBridge", code: 7, userInfo: [NSLocalizedDescriptionKey: "空白登录数据盘校验不通过，已放弃安装"])
-            }
-            let qemuDir = targetWrapper.appendingPathComponent("qemu", isDirectory: true)
-            try fm.createDirectory(at: qemuDir, withIntermediateDirectories: true)
-            let blank = qemuDir.appendingPathComponent("data.img")
-            if fm.fileExists(atPath: blank.path) { try fm.removeItem(at: blank) }
-            try fm.moveItem(at: diskDownloaded, to: blank)
+            try await installBlankDataDisk(into: targetWrapper)
         }
         try? (Self.expectedComponentPackVersion + "\n")
             .write(to: Self.componentVersionFile(in: componentsRoot), atomically: true, encoding: .utf8)
@@ -1693,6 +1954,7 @@ final class BridgeModel: ObservableObject {
         neteasePrefetchNotes = [:]
         jobCurrentIndex = nil
         consecutiveHardFailures = 0
+        consecutiveWrapperSession500Count = 0
         phase = "正在准备"; taskTitle = "正在读取歌单"; taskDetail = "准备下载，完成后由你决定何时导入"
         workflow = Task { [self] in
             do {
@@ -2174,26 +2436,35 @@ proxy: ""
             }
             log("本地已存在，跳过重复下载：\(activeTrackName)")
         } else if !isTrackHeaderLine, !consumedTrackTitleLine, let extracted = DownloadLoopGuard.extractSanitizedError(from: line) {
-            let dedupKey = "\(activeTrackName)|\(extracted.reason)"
+            var effectiveReason = extracted.reason
+            if DownloadLoopGuard.isWrapperSession500Error(extracted.reason) {
+                consecutiveWrapperSession500Count += 1
+                if consecutiveWrapperSession500Count >= 2 {
+                    let reloginGuidance = "登录会话可能已失效（连续出现 \(extracted.reason)），请到「设置 → Apple 账号」先点「退出登录 / 清除登录数据」再重新登录"
+                    effectiveReason = reloginGuidance
+                    appleLoginNote = reloginGuidance
+                }
+            }
+            let dedupKey = "\(activeTrackName)|\(effectiveReason)"
             if !isBatchAppleList, jobCurrentIndex != nil {
                 if extracted.isPermanentSkip {
-                    currentSongPermanentSkipReason = extracted.reason
+                    currentSongPermanentSkipReason = effectiveReason
                 } else {
-                    currentSongErrorDetail = extracted.reason
+                    currentSongErrorDetail = effectiveReason
                 }
             }
             if isBatchAppleList, let curIdx = appleBatchTrackIndex, var job = downloadJob, job.entries.indices.contains(curIdx) {
-                appleBatchTrackError = extracted.reason
+                appleBatchTrackError = effectiveReason
                 appleBatchTrackSkipped = extracted.isPermanentSkip
                 job.entries[curIdx].state = extracted.isPermanentSkip ? .skipped : .failed
-                job.entries[curIdx].detail = extracted.reason
+                job.entries[curIdx].detail = effectiveReason
                 job.updatedAt = Date()
                 downloadJob = job
                 skipped = job.entries.filter { $0.state == .skipped }.count
             }
             if lastLoggedErrorKey != dedupKey {
                 lastLoggedErrorKey = dedupKey
-                log("\(extracted.isPermanentSkip ? "跳过" : "下载异常")（\(activeTrackName)）：\(extracted.reason)")
+                log("\(extracted.isPermanentSkip ? "跳过" : "下载异常")（\(activeTrackName)）：\(effectiveReason)")
             }
         }
 
@@ -2412,6 +2683,7 @@ proxy: ""
                 }
             } else {
                 consecutiveHardFailures = 0
+                consecutiveWrapperSession500Count = 0
                 let savedNames = changed.map { $0.url.lastPathComponent }.joined(separator: "、")
                 job.entries[idx].state = .downloaded
                 job.entries[idx].detail = savedNames

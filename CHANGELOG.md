@@ -1,5 +1,12 @@
 # 更新日志 / Changelog
 
+## [10.2] — 2027-01-02
+
+### 修复 / Fixed
+- Apple 账号登录假成功：登录时后台服务抢占登录盘，导致没走二次验证就报成功、下载封装失败。现登录期间互斥保护，登录结果三重验真，未完成明确报错。
+  Fixed fake Apple login success caused by background service racing the login disk; login is now mutually exclusive and verified, incomplete login reports clearly.
+- 设置页新增「退出登录 / 清除登录数据」，只清登录会话不动曲库；连续下载接口 500 时提示重新登录。
+  Added sign-out / clear login data in Settings (library untouched); repeated HTTP 500 now prompts re-login.
 ## [10.1] — 2027-01-01
 
 ### 修复 / Fixed
