@@ -66,6 +66,31 @@ struct NativeIPodImporter: Sendable {
         return FileManager.default.isExecutableFile(atPath: path)
     }
 
+    static func engineEnvironmentPATH(
+        appSupportDirectory: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+        resolvedFFmpegURL: URL? = try? NativeAudioTools.tool("ffmpeg")
+    ) -> String {
+        var dirs: [String] = []
+        if let appSupportDirectory {
+            dirs.append(appSupportDirectory.appendingPathComponent("MusicBridge/bin").path)
+            dirs.append(appSupportDirectory.appendingPathComponent("MusicBridge").path)
+        }
+        if let ffmpegDir = resolvedFFmpegURL?.deletingLastPathComponent().path, !ffmpegDir.isEmpty {
+            dirs.append(ffmpegDir)
+        }
+        dirs += ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        var seen = Set<String>()
+        return dirs.filter { !$0.isEmpty && seen.insert($0).inserted }.joined(separator: ":")
+    }
+
+    static func friendlyEngineError(from raw: String) -> String? {
+        let lower = raw.lowercased()
+        if lower.contains("ffmpeg not available") || lower.contains("ffmpeg not found") {
+            return "缺少音频处理工具 ffmpeg（原生 iPod 导入预检必需）。请到「设置 → 组件与服务」点「一键安装 ffmpeg」后重试。"
+        }
+        return nil
+    }
+
     static func resolveEngineURL(
         root: URL,
         appSupportDirectory: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
@@ -188,6 +213,10 @@ struct NativeIPodImporter: Sendable {
             guard preview.status == 0 else {
                 let errText = (String(data: preview.stderr, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let outText = (String(data: preview.data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let combined = errText.isEmpty ? outText : "\(errText)\n\(outText)"
+                if let friendly = Self.friendlyEngineError(from: combined) {
+                    throw NativeImportError.invalidPlanDetail(friendly)
+                }
                 let snippet = String((errText.isEmpty ? outText : errText).prefix(220))
                 if snippet.isEmpty {
                     throw NativeImportError.invalidPlanDetail("原生导入引擎预检退出异常（代码 \(preview.status)），已停止写入。")
@@ -232,6 +261,10 @@ struct NativeIPodImporter: Sendable {
                         guard retry.status == 0 else {
                             let errText = (String(data: retry.stderr, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                             let outText = (String(data: retry.data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            let combined = errText.isEmpty ? outText : "\(errText)\n\(outText)"
+                            if let friendly = Self.friendlyEngineError(from: combined) {
+                                throw NativeImportError.invalidPlanDetail(friendly)
+                            }
                             let snippet = String((errText.isEmpty ? outText : errText).prefix(220))
                             throw NativeImportError.invalidPlanDetail("跳过已有曲目后二次预检失败（代码 \(retry.status)）：\(snippet)")
                         }
@@ -542,7 +575,10 @@ struct NativeIPodImporter: Sendable {
               let existing = plan["tracksExisting"] as? Int, existing >= 0,
               let transcode = plan["tracksToTranscode"] as? Int, transcode >= 0,
               let copy = plan["tracksToCopy"] as? Int, copy >= 0 else {
-            let raw = String((String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+            let raw = String((String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
+            if let friendly = Self.friendlyEngineError(from: raw) {
+                throw NativeImportError.invalidPlanDetail(friendly)
+            }
             if !raw.isEmpty {
                 throw NativeImportError.invalidPlanDetail("导入计划返回格式异常，已停止写入。引擎原文：\(raw)")
             }
@@ -710,7 +746,7 @@ struct NativeIPodImporter: Sendable {
         process.executableURL = executable; process.arguments = arguments
         // Ignore the user's podkit env/config and close stdin; never answer prompts automatically.
         var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("PODKIT_") }
-        environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        environment["PATH"] = Self.engineEnvironmentPATH()
         process.environment = environment
         process.standardInput = FileHandle.nullDevice
         let output = FileManager.default.temporaryDirectory.appendingPathComponent("musicbridge-native-\(UUID()).json")

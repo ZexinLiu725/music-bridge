@@ -594,10 +594,87 @@ final class BridgeModel: ObservableObject {
         return (version.installed, missingPodkit, version.outdated || missingPodkit)
     }
 
+    /// Standalone lightweight static ffmpeg pack (`ffmpeg-1` GitHub release asset),
+    /// verified by SHA-256 and installed into `<componentsRoot>/bin/ffmpeg` (0755)
+    /// so macOS users without Homebrew can run native iPod import & conversions out of the box.
+    nonisolated static func ffmpegPackSpec(forArch arch: String? = nil) -> (url: URL, sha256: String, archLabel: String) {
+        let resolved: String = {
+            if let arch { return arch }
+            #if arch(arm64)
+            return "arm64"
+            #elseif arch(x86_64)
+            return "x64"
+            #else
+            return "arm64"
+            #endif
+        }()
+        if resolved == "x64" || resolved == "x86_64" {
+            return (
+                URL(string: "https://github.com/ZexinLiu725/music-bridge/releases/download/ffmpeg-1/ffmpeg-x64.zip")!,
+                "bbf3a00c5b3afcd0ff2f13691813c5a581c6d9efeebb1a53c1d604346922a4a9",
+                "x64"
+            )
+        }
+        return (
+            URL(string: "https://github.com/ZexinLiu725/music-bridge/releases/download/ffmpeg-1/ffmpeg-arm64.zip")!,
+            "095f0b30227b0d028f8ee5c14eb099ec19f68b6375d4c367042135adb267c084",
+            "arm64"
+        )
+    }
+
+    @discardableResult
+    nonisolated static func installFFmpeg(from extracted: URL, into componentsRoot: URL) throws -> URL {
+        let fm = FileManager.default
+        let isRegularFile: (URL) -> Bool = { url in
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+        }
+        let candidates = [
+            extracted.appendingPathComponent("ffmpeg"),
+            extracted.appendingPathComponent("bin/ffmpeg"),
+            extracted.appendingPathComponent("ffmpeg-arm64"),
+            extracted.appendingPathComponent("ffmpeg-x64")
+        ]
+        var found = candidates.first(where: isRegularFile)
+        if found == nil, let walker = fm.enumerator(at: extracted, includingPropertiesForKeys: [.isRegularFileKey]) {
+            while let item = walker.nextObject() as? URL {
+                guard isRegularFile(item) else { continue }
+                let name = item.lastPathComponent
+                if name == "ffmpeg" || name == "ffmpeg-arm64" || name == "ffmpeg-x64" {
+                    found = item
+                    break
+                }
+            }
+        }
+        guard let packedFFmpeg = found else {
+            throw NSError(
+                domain: "MusicBridge",
+                code: 8,
+                userInfo: [NSLocalizedDescriptionKey: "ffmpeg 安装包内容不完整（未找到 ffmpeg 可执行文件）"]
+            )
+        }
+        let binDir = componentsRoot.appendingPathComponent("bin", isDirectory: true)
+        try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let target = binDir.appendingPathComponent("ffmpeg")
+        if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
+        try fm.copyItem(at: packedFFmpeg, to: target)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target.path)
+        let licenseSrc = packedFFmpeg.deletingLastPathComponent().appendingPathComponent("LICENSE")
+        if isRegularFile(licenseSrc) {
+            let licenseDst = binDir.appendingPathComponent("ffmpeg.LICENSE")
+            if fm.fileExists(atPath: licenseDst.path) { try? fm.removeItem(at: licenseDst) }
+            try? fm.copyItem(at: licenseSrc, to: licenseDst)
+        }
+        return target
+    }
+
     @Published private(set) var componentsMissing = false
     @Published private(set) var installedComponentVersion: String?
     @Published private(set) var componentsOutdated = false
     @Published private(set) var podkitMissing = false
+    @Published private(set) var ffmpegMissing = false
+    @Published private(set) var installingFFmpeg = false
+    @Published private(set) var ffmpegInstallNote: String?
     /// True while the components pack is being downloaded or laid down.
     @Published private(set) var provisioning = false
     @Published private(set) var provisionProgress: Double = 0
@@ -1139,6 +1216,7 @@ final class BridgeModel: ObservableObject {
         componentsMissing = !missing.isEmpty || !files.fileExists(atPath: wrapperDir.appendingPathComponent("login-local.sh").path)
         hasComponentResumeData = files.fileExists(atPath: componentsResumeFile.path)
         let hasPodkit = podkitAvailable
+        ffmpegMissing = !ffmpegAvailable
         if !componentsMissing {
             let integrity = Self.checkComponentIntegrity(componentsRoot: componentsRoot, podkitInstalled: hasPodkit)
             let previouslyOutdated = componentsOutdated
@@ -1737,6 +1815,15 @@ final class BridgeModel: ObservableObject {
             guard let self else { return }
             do {
                 try await self.downloadAndInstallComponents()
+                if !self.ffmpegAvailable {
+                    self.appleLoginNote = "主组件已装好，正在自动补装音频处理工具 ffmpeg…"
+                    do {
+                        try await self.downloadAndInstallFFmpeg()
+                    } catch {
+                        self.ffmpegInstallNote = "自动补装未完成（\(error.localizedDescription)），可随时点「一键安装 ffmpeg」重试。"
+                        self.log("主组件已安装完成，但自动补装 ffmpeg 失败：\(error.localizedDescription)")
+                    }
+                }
                 self.provisioning = false
                 self.provisionProgress = 1
                 self.hasComponentResumeData = false
@@ -1866,6 +1953,60 @@ final class BridgeModel: ObservableObject {
         }
         try? (Self.expectedComponentPackVersion + "\n")
             .write(to: Self.componentVersionFile(in: componentsRoot), atomically: true, encoding: .utf8)
+    }
+
+    func installFFmpegPack() {
+        guard !installingFFmpeg, !provisioning else { return }
+        installingFFmpeg = true
+        ffmpegInstallNote = "正在下载独立轻量包 ffmpeg…"
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.downloadAndInstallFFmpeg()
+                self.installingFFmpeg = false
+                self.ffmpegMissing = !self.ffmpegAvailable
+                self.ffmpegInstallNote = nil
+                await self.checkService()
+            } catch {
+                self.installingFFmpeg = false
+                self.ffmpegMissing = !self.ffmpegAvailable
+                self.ffmpegInstallNote = "安装失败：\(error.localizedDescription)"
+                self.log("ffmpeg 安装失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func downloadAndInstallFFmpeg() async throws {
+        let spec = Self.ffmpegPackSpec()
+        let fm = FileManager.default
+        let staging = fm.temporaryDirectory.appendingPathComponent("music-bridge-ffmpeg-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
+        let zipURL = staging.appendingPathComponent("ffmpeg-\(spec.archLabel).zip")
+        let (downloaded, response) = try await URLSession.shared.download(from: spec.url)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            throw NSError(domain: "MusicBridge", code: 9, userInfo: [NSLocalizedDescriptionKey: "ffmpeg 安装包下载失败（HTTP \(status)）"])
+        }
+        try fm.moveItem(at: downloaded, to: zipURL)
+        ffmpegInstallNote = "下载完成，正在校验 SHA-256 并解压…"
+        let digest = try sha256Hex(of: zipURL)
+        guard digest == spec.sha256 else {
+            throw NSError(domain: "MusicBridge", code: 10, userInfo: [NSLocalizedDescriptionKey: "ffmpeg 安装包校验不通过，已放弃安装"])
+        }
+        let extracted = staging.appendingPathComponent("extracted", isDirectory: true)
+        try fm.createDirectory(at: extracted, withIntermediateDirectories: true)
+        let ditto = Process()
+        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ditto.arguments = ["-x", "-k", zipURL.path, extracted.path]
+        try ditto.run()
+        ditto.waitUntilExit()
+        guard ditto.terminationStatus == 0 else {
+            throw NSError(domain: "MusicBridge", code: 11, userInfo: [NSLocalizedDescriptionKey: "ffmpeg 安装包解压失败"])
+        }
+        let installed = try Self.installFFmpeg(from: extracted, into: componentsRoot)
+        ffmpegMissing = false
+        log("已安装独立音频处理工具 ffmpeg（\(spec.archLabel)）→ \(installed.path)")
     }
 
     /// Downloads the component pack while reporting progress into the

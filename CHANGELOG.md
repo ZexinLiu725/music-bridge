@@ -1,5 +1,11 @@
 # 更新日志 / Changelog
 
+## [10.3] — 2027-01-02
+
+### 修复 / Fixed
+- 原生导入 iPod 缺 ffmpeg：此前组件包不含 ffmpeg，没装过 Homebrew 的用户导入预览直接失败。现自动补装独立 ffmpeg 小包（约 18MB），设置页可一键安装。
+  Fixed native iPod import failing without ffmpeg; a small ffmpeg pack (~18MB) now installs automatically, with one-click install in Settings.
+
 ## [10.2] — 2027-01-02
 
 ### 修复 / Fixed

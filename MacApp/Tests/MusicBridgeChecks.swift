@@ -216,6 +216,7 @@ struct BridgeChecks {
         try await testV100FourImprovementsRegression()
         try testV101PodkitInstallAndIntegrityRegression()
         try await testV102LoginRaceAndFalseSessionRegression()
+        try testV103FFmpegPackAndPathRegression()
         print("PASS: device/import guards; quality/cover persistence; real launch arguments; cancellation; bounded motion/accessibility; config preservation; import path containment; stale readiness and EOF output")
     }
 
@@ -1112,5 +1113,62 @@ struct BridgeChecks {
                      "purgeLoginSessionFiles must never touch user library or config.yaml")
 
         print("PASS: v10.2 login lock guard, script/disk/status triple verification, consecutive 500 relogin hint, and safe logout purge")
+    }
+
+    /// v10.3 regression suite:
+    /// 1) podkit subprocess PATH prepends `<AppSupport>/MusicBridge/bin`
+    /// 2) `FFmpeg not available: ffmpeg not found` translates to actionable Chinese guidance
+    /// 3) `installFFmpeg` lands executable binary at `<componentsRoot>/bin/ffmpeg` (0755) and throws when missing
+    /// 4) `ffmpegPackSpec` pins release `ffmpeg-1` URLs and valid 64-hex SHA-256 digests for arm64 & x64
+    static func testV103FFmpegPackAndPathRegression() throws {
+        let manager = FileManager.default
+        let base = manager.temporaryDirectory.appendingPathComponent("MusicBridgeV103-\(UUID())", isDirectory: true)
+        try manager.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: base) }
+
+        // 1) PATH prepends AppSupport/MusicBridge/bin
+        let fakeAppSupport = base.appendingPathComponent("AppSupport", isDirectory: true)
+        let expectedBin = fakeAppSupport.appendingPathComponent("MusicBridge/bin").path
+        let pathValue = NativeIPodImporter.engineEnvironmentPATH(appSupportDirectory: fakeAppSupport, resolvedFFmpegURL: nil)
+        let segments = pathValue.split(separator: ":").map(String.init)
+        precondition(segments.first == expectedBin, "podkit PATH must prepend AppSupport/MusicBridge/bin: \(pathValue)")
+        precondition(segments.contains("/opt/homebrew/bin") && segments.contains("/usr/bin"))
+
+        // 2) Friendly Chinese error translation for FFmpeg not available
+        let translated = NativeIPodImporter.friendlyEngineError(from: "FFmpeg not available: ffmpeg not found")
+        precondition(translated?.contains("设置 → 组件与服务") == true && translated?.contains("一键安装 ffmpeg") == true,
+                     "Missing Chinese FFmpeg guidance: \(String(describing: translated))")
+        precondition(NativeIPodImporter.friendlyEngineError(from: "some unrelated error") == nil)
+
+        // 3) installFFmpeg lands at componentsRoot/bin/ffmpeg with 0755 & throws when missing
+        let extracted = base.appendingPathComponent("extracted", isDirectory: true)
+        let compRoot = fakeAppSupport.appendingPathComponent("MusicBridge", isDirectory: true)
+        try manager.createDirectory(at: extracted, withIntermediateDirectories: true)
+        try manager.createDirectory(at: compRoot, withIntermediateDirectories: true)
+        try "#!/bin/sh\necho ffmpeg\n".write(to: extracted.appendingPathComponent("ffmpeg"), atomically: true, encoding: .utf8)
+        try "GPLv3".write(to: extracted.appendingPathComponent("LICENSE"), atomically: true, encoding: .utf8)
+        let installed = try BridgeModel.installFFmpeg(from: extracted, into: compRoot)
+        precondition(installed.path == compRoot.appendingPathComponent("bin/ffmpeg").path)
+        precondition(manager.isExecutableFile(atPath: installed.path), "Installed ffmpeg must be executable (0755)")
+        precondition(manager.fileExists(atPath: compRoot.appendingPathComponent("bin/ffmpeg.LICENSE").path))
+
+        let emptyDir = base.appendingPathComponent("empty", isDirectory: true)
+        try manager.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+        var threwMissing = false
+        do {
+            _ = try BridgeModel.installFFmpeg(from: emptyDir, into: compRoot)
+        } catch {
+            threwMissing = error.localizedDescription.contains("ffmpeg")
+        }
+        precondition(threwMissing, "installFFmpeg must throw explicitly when binary is missing")
+
+        // 4) Pinned arm64 & x64 ffmpeg-1 specs have valid 64-hex SHA-256 digests
+        for arch in ["arm64", "x64"] {
+            let spec = BridgeModel.ffmpegPackSpec(forArch: arch)
+            precondition(spec.url.absoluteString.contains("/releases/download/ffmpeg-1/ffmpeg-\(arch).zip"))
+            precondition(spec.sha256.count == 64 && spec.sha256.allSatisfy({ $0.isHexDigit }))
+        }
+
+        print("PASS: v10.3 podkit PATH prepends AppSupport/bin, FFmpeg error Chinese guidance, and standalone ffmpeg-1 install verification")
     }
 }

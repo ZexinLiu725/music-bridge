@@ -551,8 +551,27 @@ struct SettingsPage: View {
                     }
                 }
                 MBHairline()
-                MBFormRow(title: "音频处理工具（ffmpeg）", subtitle: "用于封面压图、超规格转换与 Cover Flow 专辑聚合") {
-                    MBStatusPill(text: model.ffmpegAvailable ? "已安装" : "未安装", tone: model.ffmpegAvailable ? .success : .neutral)
+                MBFormRow(
+                    title: "音频处理工具（ffmpeg）",
+                    subtitle: model.installingFFmpeg
+                        ? (model.ffmpegInstallNote ?? "正在下载并安装独立轻量包 ffmpeg…")
+                        : (model.ffmpegAvailable
+                           ? "原生 iPod 导入（podkit）、封面压图与无损转换均已就绪"
+                           : (model.ffmpegInstallNote ?? "原生 iPod 导入（podkit）与封面/格式转换均需要 ffmpeg；点右侧一键安装独立轻量包（无需 Homebrew）。"))
+                ) {
+                    HStack(spacing: 8) {
+                        MBStatusPill(
+                            text: model.ffmpegAvailable ? "已安装" : "未安装",
+                            tone: model.ffmpegAvailable ? .success : .warning
+                        )
+                        if !model.ffmpegAvailable {
+                            Button(model.installingFFmpeg ? "正在安装…" : "一键安装 ffmpeg") {
+                                model.installFFmpegPack()
+                            }
+                            .buttonStyle(MBSecondaryButtonStyle())
+                            .disabled(model.installingFFmpeg || model.provisioning)
+                        }
+                    }
                 }
             }
             .cardSurface()
